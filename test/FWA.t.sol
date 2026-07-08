@@ -2812,26 +2812,29 @@ contract FWATest is Test {
         assertEq(uint8(_drawStatus(req0)), uint8(FWA.AcquisitionStatus.Refunded), "stale req0 late-refunds");
     }
 
-    function test_ForceDrain_BacklogRefundsWhenBoundExceeded() public {
-        pool.setUint(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 1); // tiny ceiling to force a backlog
+    /// @dev The staging queue can NEVER exceed the per-callback drain bound, even when the owner sets a
+    ///      large `maxStagedListings`. That is what makes an honored callback always fully sweep and
+    ///      select (never the `AcquisitionRefundedBacklog` fork), which closes the word-informed
+    ///      select-vs-refund steering re-roll — unconditionally, not just under the default config.
+    function test_StagingCap_NeverExceedsDrainBound() public {
+        // A large explicit cap has no effect: the effective cap is bounded by maxActivationsPerCallback (3).
+        pool.setUint(FWAConfigKeys.MAX_STAGED_LISTINGS, 100);
+
         _deposit(alice, 1 ether); // active base
-        (, uint256 b) = _openPending(); // req0 enables staging
+        (, uint256 b) = _openPending(); // enables staging
+        _deposit(bob, 1 ether); // 1
+        _deposit(bob, 1 ether); // 2
+        _deposit(bob, 1 ether); // 3 (== the per-callback drain bound)
 
-        // Stage 3 blind listings and mature them.
-        _deposit(bob, 1 ether);
-        _deposit(bob, 1 ether);
-        _deposit(bob, 1 ether);
-        vm.roll(b + pool.activationDelayBlocks());
-
-        // acquire drains 1 (count * maxActivationsPerCallback), leaving 2 matured; the callback drains 1
-        // more and still sees a matured entry -> backlog refund.
-        (,, uint256 total) = pool.quoteAcquisitionPrice();
-        vm.prank(purchaser);
-        uint256 req1 = pool.acquire{value: total}(0, 0);
-        uint256 balBefore = purchaser.balance;
-        wrapper.fulfill(address(pool), req1, 0);
-        assertEq(uint8(_drawStatus(req1)), uint8(FWA.AcquisitionStatus.Refunded), "backlog forces a refund");
-        assertEq(purchaser.balance, balBefore + total, "escrowed fee refunded on backlog");
+        // The 4th would let a matured backlog exceed one callback's drain -> rejected despite the cap of 100.
+        uint256 t = nextTokenId++;
+        nft.mint(bob, t);
+        vm.startPrank(bob);
+        nft.approve(address(pool), t);
+        vm.expectRevert(FWA.StagingQueueFull.selector);
+        pool.listNFT{value: 1 ether}(address(nft), t);
+        vm.stopPrank();
+        b; // silence unused
     }
 
     function test_CancelStaged_UnlinksMidQueue() public {
@@ -2893,14 +2896,41 @@ contract FWATest is Test {
         vm.stopPrank();
     }
 
-    function test_MaxStagedListings_ZeroIsUnlimited() public {
-        // Default (0) imposes no cap — launch behavior unchanged.
+    function test_MaxStagedListings_ZeroMeansDrainBound() public {
+        // `0` is NOT "unlimited" — it means "just the per-callback drain bound" (the safe default).
+        // Setting it explicitly behaves like the default: staging caps at maxActivationsPerCallback (3).
+        pool.setUint(FWAConfigKeys.MAX_STAGED_LISTINGS, 0);
         _deposit(alice, 1 ether);
         _openPending();
-        for (uint256 i; i < 5; i++) {
+        for (uint256 i; i < 3; i++) {
             (uint256 s,) = _deposit(bob, 1 ether);
-            assertEq(uint8(_status(s)), uint8(FWA.ListingStatus.Staged), "staged without a cap");
+            assertEq(uint8(_status(s)), uint8(FWA.ListingStatus.Staged), "staged up to the drain bound");
         }
+        uint256 t = nextTokenId++;
+        nft.mint(bob, t);
+        vm.startPrank(bob);
+        nft.approve(address(pool), t);
+        vm.expectRevert(FWA.StagingQueueFull.selector);
+        pool.listNFT{value: 1 ether}(address(nft), t); // 4th exceeds the drain bound
+        vm.stopPrank();
+    }
+
+    function test_MaxStagedListings_DefaultsToDrainBound() public {
+        // Out of the box the effective cap equals maxActivationsPerCallback (3): three deposits stage, the
+        // fourth is rejected — so the callback can always fully sweep the matured prefix (never a backlog-refund).
+        _deposit(alice, 1 ether);
+        _openPending();
+        for (uint256 i; i < 3; i++) {
+            (uint256 s,) = _deposit(bob, 1 ether);
+            assertEq(uint8(_status(s)), uint8(FWA.ListingStatus.Staged), "staged up to the default cap");
+        }
+        uint256 t = nextTokenId++;
+        nft.mint(bob, t);
+        vm.startPrank(bob);
+        nft.approve(address(pool), t);
+        vm.expectRevert(FWA.StagingQueueFull.selector);
+        pool.listNFT{value: 1 ether}(address(nft), t); // 4th exceeds the default cap
+        vm.stopPrank();
     }
 
     function test_MaxStagedListings_CounterFreesOnCancelAndDrain() public {
@@ -2958,16 +2988,19 @@ contract FWATest is Test {
     }
 
     function test_ConfigDispatcher_MaxStagedListings() public {
+        // Any value is accepted and emitted; a value above the drain bound is simply capped at use (it
+        // only ever tightens the effective cap), so the setter itself imposes no additional bound.
         _expectConfigSet(FWAConfigKeys.MAX_STAGED_LISTINGS, 7);
         pool.setUint(FWAConfigKeys.MAX_STAGED_LISTINGS, 7);
     }
 
-    /// @dev The "kill it" setting: with `maxStagedListings <= maxActivationsPerCallback` the backlog
-    ///      can't grow past what one drain clears, so the acquisition that backlog-refunds in
-    ///      `test_ForceDrain_BacklogRefundsWhenBoundExceeded` now SELECTS instead.
+    /// @dev The steady-state guarantee: because the effective staging cap is bounded by
+    ///      `maxActivationsPerCallback`, the matured backlog can't grow past what one drain clears, so an
+    ///      honored callback always fully sweeps and SELECTS — there is no attacker-controlled
+    ///      backlog-refund fork to veto/re-roll a draw. This holds by default; here we exercise the
+    ///      tightest drain bound of 1.
     function test_MaxStagedListings_ClosesBacklogRefundFork() public {
-        pool.setUint(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 1);
-        pool.setUint(FWAConfigKeys.MAX_STAGED_LISTINGS, 1); // cap == the per-callback drain
+        pool.setUint(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 1); // effective staging cap becomes 1
         _deposit(alice, 1 ether); // active base
         (, uint256 b) = _openPending();
 
@@ -2987,6 +3020,48 @@ contract FWATest is Test {
         uint256 req1 = pool.acquire{value: total}(0, 0);
         wrapper.fulfill(address(pool), req1, 0);
         assertEq(uint8(_drawStatus(req1)), uint8(FWA.AcquisitionStatus.Fulfilled), "no backlog -> selects, no refund");
+    }
+
+    /// @dev Regression for the word-informed "select-vs-refund" re-roll (the steering class that lost the
+    ///      Punk, resurfacing through the backlog-refund fork). The attack: keep a matured staging backlog
+    ///      larger than the per-callback drain bound so an honored callback refuses to select (backlog
+    ///      refund, acquisition fee returned), then, after reading the public VRF word, front-run the
+    ///      callback with `activateListings` only on FAVORABLE draws — a near-free re-roll biasing selection
+    ///      onto a chosen victim. The fix removes the lever entirely: the default cap ==
+    ///      maxActivationsPerCallback, so a backlog can never exceed one drain, and every honored callback
+    ///      fully sweeps and SELECTS. Here an attacker tries to build the over-cap backlog and cannot; the
+    ///      honored callback selects with zero pre-drain help, i.e. there is no refund fork to veto.
+    function test_Attack_BacklogVetoRerollClosedByDefault() public {
+        _deposit(alice, 1 ether); // active base (the victim listing stand-in)
+        (, uint256 b) = _openPending(); // enables staging
+
+        // Attacker fills the staging queue to the default cap (3) with pre-word filler listings...
+        _deposit(carol, 1 ether);
+        _deposit(carol, 1 ether);
+        _deposit(carol, 1 ether);
+        // ...and cannot push it past the cap to create the over-drain backlog the veto needs.
+        uint256 t = nextTokenId++;
+        nft.mint(carol, t);
+        vm.startPrank(carol);
+        nft.approve(address(pool), t);
+        vm.expectRevert(FWA.StagingQueueFull.selector);
+        pool.listNFT{value: 1 ether}(address(nft), t);
+        vm.stopPrank();
+
+        // Mature the (capped) backlog. Do NOT let acquire pre-drain it: open the target acquisition while
+        // the fillers are still immature, so the honored callback itself must sweep all <=3 before
+        // selecting — and it does, with no backlog-refund escape hatch.
+        vm.roll(b + pool.activationDelayBlocks() - pool.maxCallbackDelayBlocks()); // fillers still immature
+        (,, uint256 total) = pool.quoteAcquisitionPrice();
+        vm.prank(purchaser);
+        uint256 req = pool.acquire{value: total}(0, 0); // pre-drain clears none (immature)
+        vm.roll(b + pool.activationDelayBlocks()); // == req's honor horizon; fillers mature now
+        wrapper.fulfill(address(pool), req, 0);
+        assertEq(
+            uint8(_drawStatus(req)),
+            uint8(FWA.AcquisitionStatus.Fulfilled),
+            "honored callback always selects: no attacker-controlled backlog-refund to re-roll on"
+        );
     }
 
     function test_PendingCount_ConservedAcrossPaths() public {

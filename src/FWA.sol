@@ -432,11 +432,14 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
     /// @notice Live staging-queue length, kept in lockstep with the FIFO by `_stagingPush`/`_stagingUnlink`.
     uint256 internal stagedCount;
 
-    /// @notice Optional cap on the staging-queue length (`0` = unlimited, the default). A safety valve
-    ///         for the staging-backlog refund griefing: while an acquisition is pending, a deposit that
-    ///         would exceed this cap reverts `StagingQueueFull`. Set `<= maxActivationsPerCallback` to make
-    ///         the callback's `AcquisitionRefundedBacklog` fork unreachable (it can always fully drain);
-    ///         larger values only bound the backlog. Owner-set via `setUint(MAX_STAGED_LISTINGS, ...)`.
+    /// @notice Optional tightening of the staging-queue cap. The EFFECTIVE cap is always bounded by
+    ///         `maxActivationsPerCallback` (enforced in `_createListing`), so the block-matured backlog can
+    ///         never exceed what one `fulfillRandomWords` drain clears — the callback therefore always fully
+    ///         sweeps and selects (never the `AcquisitionRefundedBacklog` fork), which is what closes the
+    ///         word-informed select-vs-refund steering re-roll and the backlog-stuffing DoS. `0` (the
+    ///         default) means "just the drain bound"; a non-zero value only ever tightens the cap to a
+    ///         SMALLER number (a value above the drain bound has no effect). A deposit that would exceed
+    ///         the effective cap reverts `StagingQueueFull`. Owner-set via `setUint(MAX_STAGED_LISTINGS, ...)`.
     uint256 internal maxStagedListings;
 
     /// @notice Block a staged listing entered the queue; it matures at
@@ -992,9 +995,19 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
             _drainStaging(maxActivationsPerCallback);
             _activateListing(listingId);
         } else {
-            // Safety valve: bound the staging backlog so it can't be stuffed to grief the callback
-            // refund path. 0 = unlimited (default).
-            if (maxStagedListings != 0 && stagedCount >= maxStagedListings) revert StagingQueueFull();
+            // Cap the staging backlog at the per-callback drain bound so the block-matured backlog can
+            // NEVER exceed what one `fulfillRandomWords` drain clears. That is what makes the callback
+            // always fully sweep and select (never the `AcquisitionRefundedBacklog` fork), which in turn
+            // removes the word-informed select-vs-refund re-roll: after the VRF word is public a purchaser
+            // can no longer flip an honored callback between select and refund by staging/withholding a
+            // matured backlog beyond the drain bound (it also closes the backlog-stuffing DoS). The
+            // effective cap is `maxActivationsPerCallback`, tightened to a smaller explicit
+            // `maxStagedListings` when the owner sets one (`0` = just the drain bound). Enforcing it here,
+            // at the only place the queue grows, keeps the invariant unconditional (no setter can widen it).
+            uint256 cap = maxActivationsPerCallback;
+            uint256 explicitCap = maxStagedListings;
+            if (explicitCap != 0 && explicitCap < cap) cap = explicitCap;
+            if (stagedCount >= cap) revert StagingQueueFull();
             listings[listingId].status = ListingStatus.Staged;
             listingStagedAtBlock[listingId] = block.number;
             _stagingPush(listingId);
