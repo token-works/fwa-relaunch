@@ -203,8 +203,17 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
     ///         so selection + settlement + FWAToken accounting always finish. Under the SUBSCRIPTION model
     ///         the coordinator bills the subscription only the ACTUAL gas used (not this limit), so a
     ///         generous limit is not paid for per request — but it MUST stay ≤ the coordinator's
-    ///         `maxGasLimit` on the target chain (2,500,000 on mainnet). Owner-adjustable.
+    ///         `maxGasLimit` on the target chain (2,500,000 on mainnet). Owner-adjustable UPWARD only:
+    ///         floored at `MIN_CALLBACK_GAS_LIMIT` so it always covers a full `maxActivationsPerCallback`
+    ///         drain before the `gasleft()` reserve, keeping the backlog-refund fork (and the steering
+    ///         re-roll it enables) unreachable via the gas path.
     uint32 public callbackGasLimit = 1_300_000;
+
+    /// @notice Floor on `callbackGasLimit`. Sized so a worst-case honored callback — cold base (~578k) +
+    ///         `maxActivationsPerCallback`(3) expensive activations (top-seizure) + the
+    ///         `STAGING_DRAIN_GAS_RESERVE`(800k) tail — always completes without the drain tripping the
+    ///         reserve and taking the `AcquisitionRefundedBacklog` fork. Enforced in `setUint`.
+    uint32 internal constant MIN_CALLBACK_GAS_LIMIT = 1_300_000;
 
     /// @notice Block confirmations the coordinator waits before responding. Floored at
     ///         `MIN_REQUEST_CONFIRMATIONS` (3) — this is both the Chainlink mainnet minimum and the
@@ -266,12 +275,19 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
     uint256 public maxCallbackDelayBlocks = 8;
 
     /// @notice Hard ceiling on staging activations drained inside a single `fulfillRandomWords`
-    ///         callback. The drain also stops on a `gasleft()` reserve, so this is only a backstop.
-    ///         If a block-matured staged entry still remains after the drain, the acquisition is
-    ///         refunded (backlog refund) rather than selecting against a half-swept pool. Owner-adjustable.
-    ///         Kept low (3) to hold `callbackGasLimit` — and thus the per-request VRF fee the purchaser
-    ///         pays — tight; `acquire`/`acquireBatch` pre-drain the queue, so the callback rarely drains
-    ///         anything and a backlog beyond this bound is only reachable under deliberate stuffing.
+    ///         callback, AND the cap on the staging queue length (`_createListing`). IMMUTABLE by design:
+    ///         the anti-steering guarantee rests on the invariant "the block-matured backlog never exceeds
+    ///         what one callback drain clears", which is enforced in TWO places — the push-time queue cap
+    ///         and the callback drain bound. If this value could change at runtime those two could
+    ///         desynchronize (lower it against a live backlog, or raise it past what `callbackGasLimit`
+    ///         covers) and re-open the word-informed select-vs-refund steering re-roll. Set once at
+    ///         deployment with NO `setUint` branch, so it is immutable in practice and both sites always
+    ///         read the same value that can never drift. Kept low (3) to hold `callbackGasLimit` — and thus
+    ///         the per-request VRF fee — tight; `callbackGasLimit` is floored at `MIN_CALLBACK_GAS_LIMIT` so
+    ///         draining 3 activations can never trip the `gasleft()` reserve and reach the backlog-refund
+    ///         fork. Changing it requires a redeploy (FWA is the redeployable leg — see docs/MIGRATION.md).
+    ///         (Left a storage variable rather than a `constant` only because, under `optimizer_runs = 1`,
+    ///         the constant form shifted the storage layout and grew the runtime bytecode past EIP-170.)
     uint256 internal maxActivationsPerCallback = 3;
 
     /// @notice Gas the staging drain leaves unspent when invoked inside the VRF callback, reserved so
@@ -2573,7 +2589,10 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
     ///         `uint256(keyHash)`. Unknown keys revert `InvalidConfig`.
     function setUint(uint256 key, uint256 value) external onlyOwner {
         if (key == FWAConfigKeys.CALLBACK_GAS_LIMIT) {
-            if (value > type(uint32).max) revert InvalidConfig();
+            // Floored so a full maxActivationsPerCallback drain always fits before the gasleft() reserve —
+            // otherwise the AcquisitionRefundedBacklog fork (and the word-informed steering re-roll) would
+            // be reachable via the gas path.
+            if (value < MIN_CALLBACK_GAS_LIMIT || value > type(uint32).max) revert InvalidConfig();
             callbackGasLimit = uint32(value);
         } else if (key == FWAConfigKeys.VRF_SUB_ID) {
             vrfSubId = value;
@@ -2596,10 +2615,13 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         } else if (key == FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS) {
             _checkWindowInvariants(requestConfirmations, activationDelayBlocks, value, selectionTimeoutBlocks);
             maxCallbackDelayBlocks = value;
-        } else if (key == FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK) {
-            if (value == 0) revert InvalidConfig();
-            maxActivationsPerCallback = value;
-        } else if (key == FWAConfigKeys.SELECTION_TIMEOUT_BLOCKS) {
+        }
+        // MAX_ACTIVATIONS_PER_CALLBACK is intentionally not settable — it has no branch, so it is immutable
+        // in practice (set once at deployment). It is the cap used at BOTH the push-time staging gate and
+        // the callback drain bound, so allowing it to change at runtime could desync those two and re-open
+        // the word-informed select-vs-refund steering re-roll (lower it against a live backlog, or raise it
+        // past what callbackGasLimit covers). setUint on its key falls through to `revert InvalidConfig()`.
+        else if (key == FWAConfigKeys.SELECTION_TIMEOUT_BLOCKS) {
             _checkWindowInvariants(requestConfirmations, activationDelayBlocks, maxCallbackDelayBlocks, value);
             selectionTimeoutBlocks = value;
         } else if (key == FWAConfigKeys.MAX_ACQUISITIONS_PER_TX) {
@@ -2679,6 +2701,13 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         } else if (value == address(0)) {
             revert InvalidConfig();
         } else if (key == FWAConfigKeys.VRF_COORDINATOR) {
+            // Only swap the coordinator when no requests are in flight. Otherwise the old coordinator's
+            // callbacks are orphaned (they revert OnlyCoordinator), and — worse — the new coordinator
+            // re-derives requestIds from a per-consumer nonce that resets on each coordinator, so if the
+            // subId/keyHash are reused its first requests can COLLIDE with the still-Pending old requestIds
+            // and overwrite them (stranding the old purchaser's escrow and permanently inflating
+            // pendingAcquisitionCount). Requiring an empty in-flight set makes the collision unreachable.
+            if (pendingAcquisitionCount != 0) revert InvalidConfig();
             s_vrfCoordinator = IVRFCoordinatorV2Plus(value);
         } else if (key == FWAConfigKeys.PAYOUT_ADDRESS) {
             payoutAddress = value;

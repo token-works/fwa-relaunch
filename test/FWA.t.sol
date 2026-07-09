@@ -2994,32 +2994,61 @@ contract FWATest is Test {
         pool.setUint(FWAConfigKeys.MAX_STAGED_LISTINGS, 7);
     }
 
-    /// @dev The steady-state guarantee: because the effective staging cap is bounded by
-    ///      `maxActivationsPerCallback`, the matured backlog can't grow past what one drain clears, so an
-    ///      honored callback always fully sweeps and SELECTS — there is no attacker-controlled
-    ///      backlog-refund fork to veto/re-roll a draw. This holds by default; here we exercise the
-    ///      tightest drain bound of 1.
-    function test_MaxStagedListings_ClosesBacklogRefundFork() public {
-        pool.setUint(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 1); // effective staging cap becomes 1
-        _deposit(alice, 1 ether); // active base
-        (, uint256 b) = _openPending();
+    /// @dev Regression: the anti-steering invariant "staging cap == callback drain bound" can never be
+    ///      desynchronized by owner tuning, because maxActivationsPerCallback is immutable (no setUint
+    ///      branch) and callbackGasLimit is floored. Without this, an owner could LOWER the drain bound
+    ///      below a live backlog, or RAISE it past what callbackGasLimit covers, re-opening the
+    ///      AcquisitionRefundedBacklog fork and the word-informed select-vs-refund steering re-roll.
+    function test_MaxActivations_ImmutableAndGasFloored() public {
+        // The knob has no setter: any value reverts InvalidConfig (falls through the dispatcher).
+        vm.expectRevert(FWA.InvalidConfig.selector);
+        pool.setUint(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 1); // would strand a live backlog (lower)
+        vm.expectRevert(FWA.InvalidConfig.selector);
+        pool.setUint(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 10); // would outrun callbackGasLimit (raise)
 
-        _deposit(bob, 1 ether); // staged 1/1
-        // The backlog cannot be stuffed past the cap — the extra stages that formed the backlog revert.
-        uint256 t = nextTokenId++;
-        nft.mint(bob, t);
-        vm.startPrank(bob);
-        nft.approve(address(pool), t);
-        vm.expectRevert(FWA.StagingQueueFull.selector);
-        pool.listNFT{value: 1 ether}(address(nft), t);
-        vm.stopPrank();
+        // callbackGasLimit cannot be lowered below the floor (which would let the drain trip the gas
+        // reserve and reach the backlog fork); raising it above the floor is allowed.
+        vm.expectRevert(FWA.InvalidConfig.selector);
+        pool.setUint(FWAConfigKeys.CALLBACK_GAS_LIMIT, 900_000);
+        pool.setUint(FWAConfigKeys.CALLBACK_GAS_LIMIT, 2_000_000);
+        assertEq(pool.callbackGasLimit(), 2_000_000);
+    }
+
+    /// @dev With the fixed drain bound (3) an honored callback that must force-drain a FULL matured
+    ///      backlog still fully sweeps and SELECTS — no attacker-controlled backlog-refund fork.
+    function test_BacklogFork_NeverTakenAtDefaultBound() public {
+        _deposit(alice, 1 ether); // active base
+        (, uint256 b) = _openPending(); // enables staging
+        _deposit(bob, 1 ether); // staged 1
+        _deposit(bob, 1 ether); // staged 2
+        _deposit(bob, 1 ether); // staged 3 (== drain bound; 4th would revert StagingQueueFull)
 
         vm.roll(b + pool.activationDelayBlocks());
         (,, uint256 total) = pool.quoteAcquisitionPrice();
         vm.prank(purchaser);
         uint256 req1 = pool.acquire{value: total}(0, 0);
         wrapper.fulfill(address(pool), req1, 0);
-        assertEq(uint8(_drawStatus(req1)), uint8(FWA.AcquisitionStatus.Fulfilled), "no backlog -> selects, no refund");
+        assertEq(uint8(_drawStatus(req1)), uint8(FWA.AcquisitionStatus.Fulfilled), "full backlog -> selects, no refund");
+    }
+
+    /// @dev The VRF coordinator can only be swapped when no requests are in flight. Otherwise the old
+    ///      coordinator's callbacks are orphaned AND — because Chainlink re-derives requestId from a
+    ///      per-consumer nonce that resets on each coordinator — a reused subId/keyHash makes the new
+    ///      coordinator's first requestIds collide with still-Pending old ones, overwriting them
+    ///      (stranding the old purchaser's escrow and permanently inflating pendingAcquisitionCount).
+    function test_CoordinatorSwap_BlockedWhilePending() public {
+        _deposit(alice, 1 ether);
+        (uint256 req, uint256 r) = _openPending(); // pendingAcquisitionCount == 1
+        address coord2 = address(new MockVRFCoordinator());
+
+        vm.expectRevert(FWA.InvalidConfig.selector);
+        pool.setAddr(FWAConfigKeys.VRF_COORDINATOR, coord2);
+
+        // Clear the in-flight request, then the swap is allowed.
+        vm.roll(r + pool.selectionTimeoutBlocks());
+        pool.cancelAcquisition(req);
+        assertEq(pool.pendingAcquisitionCount(), 0);
+        pool.setAddr(FWAConfigKeys.VRF_COORDINATOR, coord2);
     }
 
     /// @dev Regression for the word-informed "select-vs-refund" re-roll (the steering class that lost the
@@ -3220,9 +3249,9 @@ contract FWATest is Test {
     /// @dev Every setUint key accepts a valid value and emits ConfigSet. Getters that survived the
     ///      bytecode-size demotion are also read back; for demoted knobs the event is the oracle.
     function test_ConfigDispatcher_UintKeys_SetAndEmit() public {
-        _expectConfigSet(FWAConfigKeys.CALLBACK_GAS_LIMIT, 900_000);
-        pool.setUint(FWAConfigKeys.CALLBACK_GAS_LIMIT, 900_000);
-        assertEq(pool.callbackGasLimit(), 900_000);
+        _expectConfigSet(FWAConfigKeys.CALLBACK_GAS_LIMIT, 1_500_000); // must stay >= MIN_CALLBACK_GAS_LIMIT
+        pool.setUint(FWAConfigKeys.CALLBACK_GAS_LIMIT, 1_500_000);
+        assertEq(pool.callbackGasLimit(), 1_500_000);
 
         _expectConfigSet(FWAConfigKeys.VRF_SUB_ID, 42);
         pool.setUint(FWAConfigKeys.VRF_SUB_ID, 42);
@@ -3251,8 +3280,8 @@ contract FWATest is Test {
         pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, 9);
         assertEq(pool.maxCallbackDelayBlocks(), 9);
 
-        _expectConfigSet(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 8);
-        pool.setUint(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 8);
+        // MAX_ACTIVATIONS_PER_CALLBACK is intentionally NOT settable (immutable anti-steering knob) — see
+        // test_MaxActivations_ImmutableAndGasFloored.
 
         _expectConfigSet(FWAConfigKeys.SELECTION_TIMEOUT_BLOCKS, 50);
         pool.setUint(FWAConfigKeys.SELECTION_TIMEOUT_BLOCKS, 50);
