@@ -405,11 +405,14 @@ contract FWAToken is ERC20, Ownable, ReentrancyGuard, IUnlockCallback {
     function _afterTokenTransfer(address from, address to, uint256 amount) internal override {
         if (from == address(0) || to == address(0)) return; // mint / burn
 
-        if (isDistributor[from] || isDistributor[to]) return;
-
-        address o = owner();
-        if (from == o || to == o) return;
-
+        // Evaluate the PoolManager branch BEFORE the distributor/owner exemptions. The hook bumps a per-tx
+        // transient allowance (slot 0) for exactly the amount the PoolManager will move; that allowance
+        // MUST be consumed by the PM-side transfer or it leaks for the rest of the transaction (transient
+        // storage outlives the callback's nonReentrant scope) and can be spent to move otherwise-locked
+        // FWAToken peer-to-peer. FWA is a distributor and buys FWAToken to itself (PM->FWA), and the owner
+        // and distributors can sell (seller->PM); those PM legs would hit the exemptions below and skip
+        // consumption, leaving a dangling allowance. Consuming here first closes that leak in BOTH
+        // directions while still letting the exemptions cover genuinely off-pool transfers.
         address pm = address(poolManager);
         if (from == pm || to == pm) {
             uint256 allowance = getTransferAllowance();
@@ -420,6 +423,11 @@ contract FWAToken is ERC20, Ownable, ReentrancyGuard, IUnlockCallback {
             emit AllowanceSpent(from, to, amount);
             return;
         }
+
+        if (isDistributor[from] || isDistributor[to]) return;
+
+        address o = owner();
+        if (from == o || to == o) return;
 
         revert InvalidTransfer();
     }

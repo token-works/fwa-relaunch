@@ -2129,17 +2129,27 @@ contract FWATest is Test {
         assertEq(uint256(_status(pA)), uint256(FWA.ListingStatus.Withdrawn));
     }
 
-    function test_WithdrawOnly_StagedListingCancelsInstantly() public {
+    function test_WithdrawOnly_StagedListingCancelsAfterWindow() public {
         _deposit(alice, 5 ether);
         (,, uint256 total) = pool.quoteAcquisitionPrice();
         vm.prank(purchaser);
         pool.acquire{value: total}(0, 0); // one live word -> deposits stage
+        uint256 acqBlock = block.number;
 
         (uint256 staged, uint256 tokenId) = _deposit(bob, 1 ether);
         assertEq(uint256(_status(staged)), uint256(FWA.ListingStatus.Staged));
 
-        // Even in emergency mode a staged listing (never in the tree) has an unconditional instant exit.
         pool.setBool(FWAConfigKeys.WITHDRAW_ONLY, true);
+
+        // The cancel is exit-gated while a live word could still sweep the maturing staged listing into
+        // its draw — otherwise cancelling post-word would steer the selection.
+        vm.prank(bob);
+        vm.expectRevert(FWA.WithdrawLocked.selector);
+        pool.cancelStagedListing(staged);
+
+        // withdrawOnly halts new acquisitions, so the gate self-clears once past the honored window; the
+        // staged deposit's escape hatch still works, just delayed by that window.
+        vm.roll(acqBlock + pool.maxCallbackDelayBlocks() + 1);
         uint256 bobBefore = bob.balance;
         vm.prank(bob);
         pool.cancelStagedListing(staged);
@@ -2812,26 +2822,29 @@ contract FWATest is Test {
         assertEq(uint8(_drawStatus(req0)), uint8(FWA.AcquisitionStatus.Refunded), "stale req0 late-refunds");
     }
 
-    function test_ForceDrain_BacklogRefundsWhenBoundExceeded() public {
-        pool.setUint(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 1); // tiny ceiling to force a backlog
+    /// @dev The staging queue can NEVER exceed the per-callback drain bound, even when the owner sets a
+    ///      large `maxStagedListings`. That is what makes an honored callback always fully sweep and
+    ///      select (never the `AcquisitionRefundedBacklog` fork), which closes the word-informed
+    ///      select-vs-refund steering re-roll — unconditionally, not just under the default config.
+    function test_StagingCap_NeverExceedsDrainBound() public {
+        // A large explicit cap has no effect: the effective cap is bounded by maxActivationsPerCallback (3).
+        pool.setUint(FWAConfigKeys.MAX_STAGED_LISTINGS, 100);
+
         _deposit(alice, 1 ether); // active base
-        (, uint256 b) = _openPending(); // req0 enables staging
+        (, uint256 b) = _openPending(); // enables staging
+        _deposit(bob, 1 ether); // 1
+        _deposit(bob, 1 ether); // 2
+        _deposit(bob, 1 ether); // 3 (== the per-callback drain bound)
 
-        // Stage 3 blind listings and mature them.
-        _deposit(bob, 1 ether);
-        _deposit(bob, 1 ether);
-        _deposit(bob, 1 ether);
-        vm.roll(b + pool.activationDelayBlocks());
-
-        // acquire drains 1 (count * maxActivationsPerCallback), leaving 2 matured; the callback drains 1
-        // more and still sees a matured entry -> backlog refund.
-        (,, uint256 total) = pool.quoteAcquisitionPrice();
-        vm.prank(purchaser);
-        uint256 req1 = pool.acquire{value: total}(0, 0);
-        uint256 balBefore = purchaser.balance;
-        wrapper.fulfill(address(pool), req1, 0);
-        assertEq(uint8(_drawStatus(req1)), uint8(FWA.AcquisitionStatus.Refunded), "backlog forces a refund");
-        assertEq(purchaser.balance, balBefore + total, "escrowed fee refunded on backlog");
+        // The 4th would let a matured backlog exceed one callback's drain -> rejected despite the cap of 100.
+        uint256 t = nextTokenId++;
+        nft.mint(bob, t);
+        vm.startPrank(bob);
+        nft.approve(address(pool), t);
+        vm.expectRevert(FWA.StagingQueueFull.selector);
+        pool.listNFT{value: 1 ether}(address(nft), t);
+        vm.stopPrank();
+        b; // silence unused
     }
 
     function test_CancelStaged_UnlinksMidQueue() public {
@@ -2842,6 +2855,9 @@ contract FWATest is Test {
         (uint256 s2, uint256 t2) = _deposit(bob, 2 ether);
         (uint256 s3,) = _deposit(bob, 3 ether);
 
+        // Past the honored window (still before maturity, R < D) the exit gate clears and the cancel is
+        // allowed; the entries remain staged.
+        vm.roll(b + pool.maxCallbackDelayBlocks() + 1);
         uint256 bobBefore = bob.balance;
         vm.prank(bob);
         pool.cancelStagedListing(s2); // cancel the middle entry
@@ -2865,10 +2881,36 @@ contract FWATest is Test {
 
         (, uint256 b) = _openPending();
         (uint256 staged,) = _deposit(bob, 1 ether);
+        // Past the honored window the exit gate clears, so the depositor check is reached.
+        vm.roll(b + pool.maxCallbackDelayBlocks() + 1);
         vm.prank(carol); // not the depositor
         vm.expectRevert(FWA.NotDepositor.selector);
         pool.cancelStagedListing(staged);
-        b; // silence unused
+    }
+
+    /// @dev Regression for the cancelStagedListing steering lever (independent finding by USBVadik, #4):
+    ///      a staged listing that matures inside a live request's honored window is force-drained INTO that
+    ///      request's draw by the callback (`_drainStaging` before selection), so keeping vs cancelling it
+    ///      right before the coordinator's fulfillment would flip `randomWords[0] % totalWeight` — i.e.
+    ///      which listing wins — a word-informed choice (one staged entry suffices; the PR-#1 queue cap
+    ///      does not prevent it). The cancel now respects the same exit gate as withdraw/re-price, so the
+    ///      post-word toggle is removed; the honest cancel simply waits out the honored window.
+    function test_Attack_CancelStagedSteeringGated() public {
+        _deposit(alice, 1 ether); // active base
+        (, uint256 b) = _openPending(); // live word -> deposits stage; lastSelectionBlock = b
+        (uint256 staged,) = _deposit(bob, 1 ether); // staged while pending
+
+        // Inside the honored window the cancel is gated (the steering lever).
+        vm.roll(b + pool.maxCallbackDelayBlocks());
+        vm.prank(bob);
+        vm.expectRevert(FWA.WithdrawLocked.selector);
+        pool.cancelStagedListing(staged);
+
+        // Once every pending request is past its honorable horizon, the cancel is allowed again.
+        vm.roll(b + pool.maxCallbackDelayBlocks() + 1);
+        vm.prank(bob);
+        pool.cancelStagedListing(staged);
+        assertEq(uint8(_status(staged)), uint8(FWA.ListingStatus.Withdrawn), "cancel allowed once the window clears");
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -2893,14 +2935,41 @@ contract FWATest is Test {
         vm.stopPrank();
     }
 
-    function test_MaxStagedListings_ZeroIsUnlimited() public {
-        // Default (0) imposes no cap — launch behavior unchanged.
+    function test_MaxStagedListings_ZeroMeansDrainBound() public {
+        // `0` is NOT "unlimited" — it means "just the per-callback drain bound" (the safe default).
+        // Setting it explicitly behaves like the default: staging caps at maxActivationsPerCallback (3).
+        pool.setUint(FWAConfigKeys.MAX_STAGED_LISTINGS, 0);
         _deposit(alice, 1 ether);
         _openPending();
-        for (uint256 i; i < 5; i++) {
+        for (uint256 i; i < 3; i++) {
             (uint256 s,) = _deposit(bob, 1 ether);
-            assertEq(uint8(_status(s)), uint8(FWA.ListingStatus.Staged), "staged without a cap");
+            assertEq(uint8(_status(s)), uint8(FWA.ListingStatus.Staged), "staged up to the drain bound");
         }
+        uint256 t = nextTokenId++;
+        nft.mint(bob, t);
+        vm.startPrank(bob);
+        nft.approve(address(pool), t);
+        vm.expectRevert(FWA.StagingQueueFull.selector);
+        pool.listNFT{value: 1 ether}(address(nft), t); // 4th exceeds the drain bound
+        vm.stopPrank();
+    }
+
+    function test_MaxStagedListings_DefaultsToDrainBound() public {
+        // Out of the box the effective cap equals maxActivationsPerCallback (3): three deposits stage, the
+        // fourth is rejected — so the callback can always fully sweep the matured prefix (never a backlog-refund).
+        _deposit(alice, 1 ether);
+        _openPending();
+        for (uint256 i; i < 3; i++) {
+            (uint256 s,) = _deposit(bob, 1 ether);
+            assertEq(uint8(_status(s)), uint8(FWA.ListingStatus.Staged), "staged up to the default cap");
+        }
+        uint256 t = nextTokenId++;
+        nft.mint(bob, t);
+        vm.startPrank(bob);
+        nft.approve(address(pool), t);
+        vm.expectRevert(FWA.StagingQueueFull.selector);
+        pool.listNFT{value: 1 ether}(address(nft), t); // 4th exceeds the default cap
+        vm.stopPrank();
     }
 
     function test_MaxStagedListings_CounterFreesOnCancelAndDrain() public {
@@ -2921,7 +2990,9 @@ contract FWATest is Test {
         pool.listNFT{value: 1 ether}(address(nft), t3);
         vm.stopPrank();
 
-        // Cancelling a staged entry frees a slot -> a new stage now succeeds.
+        // Cancelling a staged entry frees a slot -> a new stage now succeeds. (Past the honored window so
+        // the exit gate on the cancel is clear; entries are still staged, R < D.)
+        vm.roll(b + pool.maxCallbackDelayBlocks() + 1);
         vm.prank(bob);
         pool.cancelStagedListing(s2);
         (uint256 s3,) = _deposit(bob, 1 ether); // back to 2/2
@@ -2958,35 +3029,109 @@ contract FWATest is Test {
     }
 
     function test_ConfigDispatcher_MaxStagedListings() public {
+        // Any value is accepted and emitted; a value above the drain bound is simply capped at use (it
+        // only ever tightens the effective cap), so the setter itself imposes no additional bound.
         _expectConfigSet(FWAConfigKeys.MAX_STAGED_LISTINGS, 7);
         pool.setUint(FWAConfigKeys.MAX_STAGED_LISTINGS, 7);
     }
 
-    /// @dev The "kill it" setting: with `maxStagedListings <= maxActivationsPerCallback` the backlog
-    ///      can't grow past what one drain clears, so the acquisition that backlog-refunds in
-    ///      `test_ForceDrain_BacklogRefundsWhenBoundExceeded` now SELECTS instead.
-    function test_MaxStagedListings_ClosesBacklogRefundFork() public {
-        pool.setUint(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 1);
-        pool.setUint(FWAConfigKeys.MAX_STAGED_LISTINGS, 1); // cap == the per-callback drain
-        _deposit(alice, 1 ether); // active base
-        (, uint256 b) = _openPending();
+    /// @dev Regression: the anti-steering invariant "staging cap == callback drain bound" can never be
+    ///      desynchronized by owner tuning, because maxActivationsPerCallback is immutable (no setUint
+    ///      branch) and callbackGasLimit is floored. Without this, an owner could LOWER the drain bound
+    ///      below a live backlog, or RAISE it past what callbackGasLimit covers, re-opening the
+    ///      AcquisitionRefundedBacklog fork and the word-informed select-vs-refund steering re-roll.
+    function test_MaxActivations_ImmutableAndGasFloored() public {
+        // The knob has no setter: any value reverts InvalidConfig (falls through the dispatcher).
+        vm.expectRevert(FWA.InvalidConfig.selector);
+        pool.setUint(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 1); // would strand a live backlog (lower)
+        vm.expectRevert(FWA.InvalidConfig.selector);
+        pool.setUint(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 10); // would outrun callbackGasLimit (raise)
 
-        _deposit(bob, 1 ether); // staged 1/1
-        // The backlog cannot be stuffed past the cap — the extra stages that formed the backlog revert.
-        uint256 t = nextTokenId++;
-        nft.mint(bob, t);
-        vm.startPrank(bob);
-        nft.approve(address(pool), t);
-        vm.expectRevert(FWA.StagingQueueFull.selector);
-        pool.listNFT{value: 1 ether}(address(nft), t);
-        vm.stopPrank();
+        // callbackGasLimit cannot be lowered below the floor (which would let the drain trip the gas
+        // reserve and reach the backlog fork); raising it above the floor is allowed.
+        vm.expectRevert(FWA.InvalidConfig.selector);
+        pool.setUint(FWAConfigKeys.CALLBACK_GAS_LIMIT, 900_000);
+        pool.setUint(FWAConfigKeys.CALLBACK_GAS_LIMIT, 2_000_000);
+        assertEq(pool.callbackGasLimit(), 2_000_000);
+    }
+
+    /// @dev With the fixed drain bound (3) an honored callback that must force-drain a FULL matured
+    ///      backlog still fully sweeps and SELECTS — no attacker-controlled backlog-refund fork.
+    function test_BacklogFork_NeverTakenAtDefaultBound() public {
+        _deposit(alice, 1 ether); // active base
+        (, uint256 b) = _openPending(); // enables staging
+        _deposit(bob, 1 ether); // staged 1
+        _deposit(bob, 1 ether); // staged 2
+        _deposit(bob, 1 ether); // staged 3 (== drain bound; 4th would revert StagingQueueFull)
 
         vm.roll(b + pool.activationDelayBlocks());
         (,, uint256 total) = pool.quoteAcquisitionPrice();
         vm.prank(purchaser);
         uint256 req1 = pool.acquire{value: total}(0, 0);
         wrapper.fulfill(address(pool), req1, 0);
-        assertEq(uint8(_drawStatus(req1)), uint8(FWA.AcquisitionStatus.Fulfilled), "no backlog -> selects, no refund");
+        assertEq(uint8(_drawStatus(req1)), uint8(FWA.AcquisitionStatus.Fulfilled), "full backlog -> selects, no refund");
+    }
+
+    /// @dev The VRF coordinator can only be swapped when no requests are in flight. Otherwise the old
+    ///      coordinator's callbacks are orphaned AND — because Chainlink re-derives requestId from a
+    ///      per-consumer nonce that resets on each coordinator — a reused subId/keyHash makes the new
+    ///      coordinator's first requestIds collide with still-Pending old ones, overwriting them
+    ///      (stranding the old purchaser's escrow and permanently inflating pendingAcquisitionCount).
+    function test_CoordinatorSwap_BlockedWhilePending() public {
+        _deposit(alice, 1 ether);
+        (uint256 req, uint256 r) = _openPending(); // pendingAcquisitionCount == 1
+        address coord2 = address(new MockVRFCoordinator());
+
+        vm.expectRevert(FWA.InvalidConfig.selector);
+        pool.setAddr(FWAConfigKeys.VRF_COORDINATOR, coord2);
+
+        // Clear the in-flight request, then the swap is allowed.
+        vm.roll(r + pool.selectionTimeoutBlocks());
+        pool.cancelAcquisition(req);
+        assertEq(pool.pendingAcquisitionCount(), 0);
+        pool.setAddr(FWAConfigKeys.VRF_COORDINATOR, coord2);
+    }
+
+    /// @dev Regression for the word-informed "select-vs-refund" re-roll (the steering class that lost the
+    ///      Punk, resurfacing through the backlog-refund fork). The attack: keep a matured staging backlog
+    ///      larger than the per-callback drain bound so an honored callback refuses to select (backlog
+    ///      refund, acquisition fee returned), then, after reading the public VRF word, front-run the
+    ///      callback with `activateListings` only on FAVORABLE draws — a near-free re-roll biasing selection
+    ///      onto a chosen victim. The fix removes the lever entirely: the default cap ==
+    ///      maxActivationsPerCallback, so a backlog can never exceed one drain, and every honored callback
+    ///      fully sweeps and SELECTS. Here an attacker tries to build the over-cap backlog and cannot; the
+    ///      honored callback selects with zero pre-drain help, i.e. there is no refund fork to veto.
+    function test_Attack_BacklogVetoRerollClosedByDefault() public {
+        _deposit(alice, 1 ether); // active base (the victim listing stand-in)
+        (, uint256 b) = _openPending(); // enables staging
+
+        // Attacker fills the staging queue to the default cap (3) with pre-word filler listings...
+        _deposit(carol, 1 ether);
+        _deposit(carol, 1 ether);
+        _deposit(carol, 1 ether);
+        // ...and cannot push it past the cap to create the over-drain backlog the veto needs.
+        uint256 t = nextTokenId++;
+        nft.mint(carol, t);
+        vm.startPrank(carol);
+        nft.approve(address(pool), t);
+        vm.expectRevert(FWA.StagingQueueFull.selector);
+        pool.listNFT{value: 1 ether}(address(nft), t);
+        vm.stopPrank();
+
+        // Mature the (capped) backlog. Do NOT let acquire pre-drain it: open the target acquisition while
+        // the fillers are still immature, so the honored callback itself must sweep all <=3 before
+        // selecting — and it does, with no backlog-refund escape hatch.
+        vm.roll(b + pool.activationDelayBlocks() - pool.maxCallbackDelayBlocks()); // fillers still immature
+        (,, uint256 total) = pool.quoteAcquisitionPrice();
+        vm.prank(purchaser);
+        uint256 req = pool.acquire{value: total}(0, 0); // pre-drain clears none (immature)
+        vm.roll(b + pool.activationDelayBlocks()); // == req's honor horizon; fillers mature now
+        wrapper.fulfill(address(pool), req, 0);
+        assertEq(
+            uint8(_drawStatus(req)),
+            uint8(FWA.AcquisitionStatus.Fulfilled),
+            "honored callback always selects: no attacker-controlled backlog-refund to re-roll on"
+        );
     }
 
     function test_PendingCount_ConservedAcrossPaths() public {
@@ -3145,9 +3290,9 @@ contract FWATest is Test {
     /// @dev Every setUint key accepts a valid value and emits ConfigSet. Getters that survived the
     ///      bytecode-size demotion are also read back; for demoted knobs the event is the oracle.
     function test_ConfigDispatcher_UintKeys_SetAndEmit() public {
-        _expectConfigSet(FWAConfigKeys.CALLBACK_GAS_LIMIT, 900_000);
-        pool.setUint(FWAConfigKeys.CALLBACK_GAS_LIMIT, 900_000);
-        assertEq(pool.callbackGasLimit(), 900_000);
+        _expectConfigSet(FWAConfigKeys.CALLBACK_GAS_LIMIT, 1_500_000); // must stay >= MIN_CALLBACK_GAS_LIMIT
+        pool.setUint(FWAConfigKeys.CALLBACK_GAS_LIMIT, 1_500_000);
+        assertEq(pool.callbackGasLimit(), 1_500_000);
 
         _expectConfigSet(FWAConfigKeys.VRF_SUB_ID, 42);
         pool.setUint(FWAConfigKeys.VRF_SUB_ID, 42);
@@ -3176,8 +3321,8 @@ contract FWATest is Test {
         pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, 9);
         assertEq(pool.maxCallbackDelayBlocks(), 9);
 
-        _expectConfigSet(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 8);
-        pool.setUint(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 8);
+        // MAX_ACTIVATIONS_PER_CALLBACK is intentionally NOT settable (immutable anti-steering knob) — see
+        // test_MaxActivations_ImmutableAndGasFloored.
 
         _expectConfigSet(FWAConfigKeys.SELECTION_TIMEOUT_BLOCKS, 50);
         pool.setUint(FWAConfigKeys.SELECTION_TIMEOUT_BLOCKS, 50);

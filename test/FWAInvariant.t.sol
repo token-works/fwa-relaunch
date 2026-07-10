@@ -332,6 +332,7 @@ contract FWAInvariant is Test {
         liabilities += pool.accruedOwnerFees(); // protocol fees held until the owner claims them
         liabilities += pool.topListingPot(); // accrued topListingShare owed to the current top holder
         liabilities += pool.tokenBuyAllowanceTotal(); // ETH earmarked for purchasers' FWAToken buys (Mechanism 1)
+        liabilities += pool.vrfReserve(); // collected VRF service fees held for the subscription top-up
 
         assertGe(address(pool).balance, liabilities, "insolvent: balance < obligations");
     }

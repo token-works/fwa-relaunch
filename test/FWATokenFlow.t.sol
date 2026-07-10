@@ -161,29 +161,37 @@ contract FWATokenFlowTest is Deployers, TokenPosmHelper {
     ///      raised `callbackGasLimit` still covers drain + selection + settlement with headroom.
     function test_FulfillCallbackGas_WithMaxStagingDrain() public {
         _deposit(alice, 1 ether); // active base so selection has a target
-        uint256 cap = 3; // mirrors FWA.maxActivationsPerCallback default (getter dropped for bytecode size)
+        uint256 cap = 3; // == FWA.maxActivationsPerCallback == default maxStagedListings (getters dropped for bytecode size)
 
-        // Open a pending acquisition so the following deposits stage, then stage 2*cap of them.
+        // Open a pending acquisition so the following deposits stage.
         (,, uint256 total0) = pool.quoteAcquisitionPrice();
         vm.deal(purchaserA, purchaserA.balance + total0);
         vm.prank(purchaserA);
         pool.acquire{value: total0}(0, 0);
-        uint256 b = block.number;
-        for (uint256 i = 0; i < cap * 2; i++) {
+
+        // Stage a FULL queue (cap) of pre-word listings. Under the fix the staging cap bounds the queue at
+        // `cap`, so this is the DEEPEST backlog possible — and the point is that the callback can still
+        // fully sweep it. They mature `activationDelayBlocks` after this block.
+        for (uint256 i = 0; i < cap; i++) {
             _deposit(bob, 1 ether + i); // distinct backings
         }
 
-        // Mature the staged backlog.
-        vm.roll(b + pool.activationDelayBlocks());
-
-        // The acquire-time drain clears `cap` of them; the callback then drains the remaining `cap`.
-        // Overpay generously: the acquire's own drain re-prices the pool between the quote and the fee
-        // validation, so send a buffer (excess is refunded) rather than the exact quote.
+        // Advance to one block BEFORE the backlog matures, then open the TARGET acquisition: the staged
+        // entries are still immature, so acquire's pre-drain clears none and the FULL cap is left for the
+        // callback. (`activationDelayBlocks` > `maxCallbackDelayBlocks` — the window invariant — so an
+        // acquisition opened here still honors a callback that lands one block later, at maturity.) Roll
+        // relative to block.number (never a stored snapshot, which the via-IR build re-reads as current).
+        vm.roll(block.number + pool.activationDelayBlocks() - 1);
         (,, uint256 total1) = pool.quoteAcquisitionPrice();
-        uint256 sent = total1 + 5 ether;
+        uint256 sent = total1 + 5 ether; // buffer; excess refunded
         vm.deal(purchaserA, purchaserA.balance + sent);
         vm.prank(purchaserA);
-        uint256 reqId = pool.acquire{value: sent}(0, 0);
+        uint256 reqId = pool.acquire{value: sent}(0, 0); // pre-drain clears 0 (backlog still immature)
+
+        // One block later the backlog matures and the callback lands honored (well within
+        // maxCallbackDelayBlocks of the request): it force-drains the full `cap` before selecting — the
+        // worst honored callback the raised callbackGasLimit must cover.
+        vm.roll(block.number + 1);
 
         uint256[] memory words = new uint256[](1);
         words[0] = 0;
