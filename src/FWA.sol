@@ -1036,10 +1036,22 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice Cancel one of your still-staged listings before it activates: returns the NFT and its
-    ///         backing ETH. Always available — a staged listing is not in the selection tree, so
-    ///         cancelling it can never steer an acquisition. This is the escape hatch that keeps a
-    ///         staged deposit from locking while acquisitions are pending or in emergency withdraw-only mode.
+    ///         backing ETH.
+    /// @dev Gated by the SAME exit lock as `withdrawListing`/`updateBacking`. A staged listing that
+    ///      matures inside a live request's honored window is force-drained INTO that request's draw by
+    ///      the callback (`_drainStaging` runs before selection), so keeping it vs cancelling it right
+    ///      before the coordinator's fulfillment changes `totalWeight` — and therefore
+    ///      `randomWords[0] % totalWeight`, i.e. which listing wins. Because the cancel decision can be made
+    ///      AFTER the word is observable in the mempool, an un-gated cancel is a word-informed steering
+    ///      lever (a single staged entry suffices; the PR-#1 queue cap does not prevent it). Applying the
+    ///      exit gate removes the post-word choice. In `withdrawOnly` no new acquisition refreshes
+    ///      `lastSelectionBlock`, so the gate self-clears within `maxCallbackDelayBlocks` and the staged
+    ///      deposit's escape hatch still works, just delayed by that window.
     function cancelStagedListing(uint256 listingId) external nonReentrant {
+        // A staged listing maturing inside a live honored window is part of that draw; gating the cancel
+        // stops it from being toggled in/out of the selection after the VRF word is observable.
+        _requireExitUnlocked();
+
         Listing storage listing = listings[listingId];
         if (listing.status != ListingStatus.Staged) revert ListingNotStaged();
         if (listing.depositor != msg.sender) revert NotDepositor();

@@ -2129,17 +2129,27 @@ contract FWATest is Test {
         assertEq(uint256(_status(pA)), uint256(FWA.ListingStatus.Withdrawn));
     }
 
-    function test_WithdrawOnly_StagedListingCancelsInstantly() public {
+    function test_WithdrawOnly_StagedListingCancelsAfterWindow() public {
         _deposit(alice, 5 ether);
         (,, uint256 total) = pool.quoteAcquisitionPrice();
         vm.prank(purchaser);
         pool.acquire{value: total}(0, 0); // one live word -> deposits stage
+        uint256 acqBlock = block.number;
 
         (uint256 staged, uint256 tokenId) = _deposit(bob, 1 ether);
         assertEq(uint256(_status(staged)), uint256(FWA.ListingStatus.Staged));
 
-        // Even in emergency mode a staged listing (never in the tree) has an unconditional instant exit.
         pool.setBool(FWAConfigKeys.WITHDRAW_ONLY, true);
+
+        // The cancel is exit-gated while a live word could still sweep the maturing staged listing into
+        // its draw — otherwise cancelling post-word would steer the selection.
+        vm.prank(bob);
+        vm.expectRevert(FWA.WithdrawLocked.selector);
+        pool.cancelStagedListing(staged);
+
+        // withdrawOnly halts new acquisitions, so the gate self-clears once past the honored window; the
+        // staged deposit's escape hatch still works, just delayed by that window.
+        vm.roll(acqBlock + pool.maxCallbackDelayBlocks() + 1);
         uint256 bobBefore = bob.balance;
         vm.prank(bob);
         pool.cancelStagedListing(staged);
@@ -2845,6 +2855,9 @@ contract FWATest is Test {
         (uint256 s2, uint256 t2) = _deposit(bob, 2 ether);
         (uint256 s3,) = _deposit(bob, 3 ether);
 
+        // Past the honored window (still before maturity, R < D) the exit gate clears and the cancel is
+        // allowed; the entries remain staged.
+        vm.roll(b + pool.maxCallbackDelayBlocks() + 1);
         uint256 bobBefore = bob.balance;
         vm.prank(bob);
         pool.cancelStagedListing(s2); // cancel the middle entry
@@ -2868,10 +2881,36 @@ contract FWATest is Test {
 
         (, uint256 b) = _openPending();
         (uint256 staged,) = _deposit(bob, 1 ether);
+        // Past the honored window the exit gate clears, so the depositor check is reached.
+        vm.roll(b + pool.maxCallbackDelayBlocks() + 1);
         vm.prank(carol); // not the depositor
         vm.expectRevert(FWA.NotDepositor.selector);
         pool.cancelStagedListing(staged);
-        b; // silence unused
+    }
+
+    /// @dev Regression for the cancelStagedListing steering lever (independent finding by USBVadik, #4):
+    ///      a staged listing that matures inside a live request's honored window is force-drained INTO that
+    ///      request's draw by the callback (`_drainStaging` before selection), so keeping vs cancelling it
+    ///      right before the coordinator's fulfillment would flip `randomWords[0] % totalWeight` — i.e.
+    ///      which listing wins — a word-informed choice (one staged entry suffices; the PR-#1 queue cap
+    ///      does not prevent it). The cancel now respects the same exit gate as withdraw/re-price, so the
+    ///      post-word toggle is removed; the honest cancel simply waits out the honored window.
+    function test_Attack_CancelStagedSteeringGated() public {
+        _deposit(alice, 1 ether); // active base
+        (, uint256 b) = _openPending(); // live word -> deposits stage; lastSelectionBlock = b
+        (uint256 staged,) = _deposit(bob, 1 ether); // staged while pending
+
+        // Inside the honored window the cancel is gated (the steering lever).
+        vm.roll(b + pool.maxCallbackDelayBlocks());
+        vm.prank(bob);
+        vm.expectRevert(FWA.WithdrawLocked.selector);
+        pool.cancelStagedListing(staged);
+
+        // Once every pending request is past its honorable horizon, the cancel is allowed again.
+        vm.roll(b + pool.maxCallbackDelayBlocks() + 1);
+        vm.prank(bob);
+        pool.cancelStagedListing(staged);
+        assertEq(uint8(_status(staged)), uint8(FWA.ListingStatus.Withdrawn), "cancel allowed once the window clears");
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -2951,7 +2990,9 @@ contract FWATest is Test {
         pool.listNFT{value: 1 ether}(address(nft), t3);
         vm.stopPrank();
 
-        // Cancelling a staged entry frees a slot -> a new stage now succeeds.
+        // Cancelling a staged entry frees a slot -> a new stage now succeeds. (Past the honored window so
+        // the exit gate on the cancel is clear; entries are still staged, R < D.)
+        vm.roll(b + pool.maxCallbackDelayBlocks() + 1);
         vm.prank(bob);
         pool.cancelStagedListing(s2);
         (uint256 s3,) = _deposit(bob, 1 ether); // back to 2/2
