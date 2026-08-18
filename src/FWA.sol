@@ -2567,7 +2567,11 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback, IEntropyConsumer {
     ///         rejected for every key except `WHITELIST_MANAGER` (zero revokes the manager). Swapping
     ///         `ENTROPY` strands in-flight requests (their callbacks fail the new-address auth) until
     ///         they clear through `cancelAcquisition`; swapping `ENTROPY_PROVIDER` is safe mid-flight —
-    ///         pending requests keep their recorded provider. Unknown keys revert `InvalidConfig`.
+    ///         pending requests keep their recorded provider. Runbook rule for either swap: only
+    ///         migrate to a source whose live sequence counter (`getProviderInfoV2`) already exceeds
+    ///         FWA's highest recorded request id — sequence numbers are only unique per provider, and
+    ///         a colliding assignment makes `acquire` revert `RequestCollision` (fail-closed) until
+    ///         the counter passes FWA's history. Unknown keys revert `InvalidConfig`.
     function setAddr(uint256 key, address value) external onlyOwner {
         if (key == FWAConfigKeys.WHITELIST_MANAGER) {
             whitelistManager = value; // zero allowed: revokes the manager (msg.sender is never zero)

@@ -35,6 +35,12 @@ contract MockEntropy {
         provider = p;
     }
 
+    /// @dev Rewind/advance the sequence counter, modelling a migration to a provider whose
+    ///      counter is behind FWA's recorded ids (sequence numbers are only unique per provider).
+    function setNextSequence(uint256 v) external {
+        nextRequestId = v;
+    }
+
     function getFeeV2(address, uint32) external view returns (uint128) {
         return fee;
     }
@@ -3108,6 +3114,59 @@ contract FWATest is Test {
         assertEq(pool.entropyFee(), 0.005 ether, "fee tracks the provider quote");
         wrapper.setFee(0.5 ether);
         assertEq(pool.entropyFee(), 0.5 ether, "fee re-quotes live");
+    }
+
+    function test_RequestCollision_FailsClosed_WhenSequenceReused() public {
+        _deposit(alice, 5 ether);
+        _deposit(bob, 5 ether);
+
+        // Request 1 opens acquisition id 1 (still Pending).
+        (uint256 req1,) = _openPending();
+        assertEq(req1, 1);
+
+        // Model an ENTROPY/ENTROPY_PROVIDER migration to a source whose sequence counter is behind
+        // FWA's recorded ids: the next request would be assigned the already-used sequence 1.
+        pool.setAddr(FWAConfigKeys.ENTROPY_PROVIDER, makeAddr("new provider"));
+        wrapper.setNextSequence(1);
+
+        (,, uint256 total) = pool.quoteAcquisitionPrice();
+        vm.prank(purchaser);
+        vm.expectRevert(FWA.RequestCollision.selector);
+        pool.acquire{value: total}(0, 0);
+
+        // Fail-closed and recoverable: once the source's counter is past FWA's history, acquire works.
+        wrapper.setNextSequence(2);
+        vm.prank(purchaser);
+        uint256 req2 = pool.acquire{value: total}(0, 0);
+        assertEq(req2, 2);
+    }
+
+    function test_ProviderMigration_PendingRequestsKeepTheirProvider() public {
+        _deposit(alice, 5 ether);
+        _deposit(bob, 5 ether);
+
+        address oldProvider = wrapper.provider();
+        (uint256 req1,) = _openPending();
+        assertEq(pool.acquisitionProvider(req1), oldProvider, "pinned at request time");
+
+        // Owner migrates the provider while req1 is in flight.
+        address newProvider = makeAddr("new provider");
+        pool.setAddr(FWAConfigKeys.ENTROPY_PROVIDER, newProvider);
+
+        // New requests pin the new provider.
+        (uint256 req2,) = _openPending();
+        assertEq(pool.acquisitionProvider(req2), newProvider, "new requests pin the new provider");
+
+        // The old provider's delivery for the old request is still honored...
+        wrapper.fulfillAs(address(pool), req1, oldProvider, 0);
+        assertEq(uint8(_drawStatus(req1)), uint8(FWA.AcquisitionStatus.Fulfilled), "old request honored");
+
+        // ...and cannot deliver for the new request.
+        vm.expectRevert(FWA.UnknownRequest.selector);
+        wrapper.fulfillAs(address(pool), req2, oldProvider, 0);
+
+        wrapper.fulfillAs(address(pool), req2, newProvider, 0);
+        assertEq(uint8(_drawStatus(req2)), uint8(FWA.AcquisitionStatus.Fulfilled), "new request honored by new provider");
     }
 
     /*//////////////////////////////////////////////////////////////
