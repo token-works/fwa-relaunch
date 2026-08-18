@@ -5,7 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {FWA} from "../src/FWA.sol";
 import {FWAConfigKeys} from "../src/FWAConfigKeys.sol";
 import {MockERC721} from "../lib/solady/test/utils/mocks/MockERC721.sol";
-import {MockVRFCoordinator} from "./FWA.t.sol";
+import {MockEntropy} from "./FWA.t.sol";
 
 /// @dev Drives the FWA pool with bounded, always-valid actions so the invariant runner can
 ///      explore deposit/acquisition/claim/withdraw sequences. Acquisitions are fully concurrent: `acquisition`
@@ -14,7 +14,7 @@ import {MockVRFCoordinator} from "./FWA.t.sol";
 ///      live-weight selection, and the cancel-and-refund path.
 contract FWAHandler is Test {
     FWA internal pool;
-    MockVRFCoordinator internal wrapper;
+    MockEntropy internal wrapper;
     MockERC721 internal nft;
 
     address[] internal actors;
@@ -36,7 +36,7 @@ contract FWAHandler is Test {
     uint256 internal constant MAX_LISTINGS = 64; // bound array growth and per-check loops
     uint256 internal constant MAX_PENDING = 32; // bound concurrent in-flight acquisitions
 
-    constructor(FWA _fwa, MockVRFCoordinator _wrapper, MockERC721 _nft) {
+    constructor(FWA _fwa, MockEntropy _wrapper, MockERC721 _nft) {
         pool = _fwa;
         wrapper = _wrapper;
         nft = _nft;
@@ -287,13 +287,13 @@ contract FWAHandler is Test {
 ///      stay consistent across any sequence of actions.
 contract FWAInvariant is Test {
     FWA internal pool;
-    MockVRFCoordinator internal wrapper;
+    MockEntropy internal wrapper;
     MockERC721 internal nft;
     FWAHandler internal handler;
 
     function setUp() public {
-        wrapper = new MockVRFCoordinator();
-        pool = new FWA(address(wrapper), 1, bytes32(0)); // owner == this contract
+        wrapper = new MockEntropy();
+        pool = new FWA(address(wrapper), wrapper.provider()); // owner == this contract
         pool.setBool(FWAConfigKeys.ACQUISITIONS_ENABLED, true); // open the game (deploy starts in the loading phase)
         pool.setBool(FWAConfigKeys.WHITELIST_ENABLED, false); // allow the handler's mock collection
         nft = new MockERC721();

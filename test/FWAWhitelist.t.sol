@@ -6,14 +6,14 @@ import {FWA} from "../src/FWA.sol";
 import {FWAConfigKeys} from "../src/FWAConfigKeys.sol";
 import {FWAWhitelist} from "../src/FWAWhitelist.sol";
 import {MockERC721} from "../lib/solady/test/utils/mocks/MockERC721.sol";
-import {MockVRFCoordinator} from "./FWA.t.sol";
+import {MockEntropy} from "./FWA.t.sol";
 
 /// @dev FWAWhitelist as FWA's WHITELIST_MANAGER: owner curation passthrough, the TTT
 ///      burn-to-whitelist path, and the sticky block-list. FWA runs tokenless here — the whitelist
 ///      surface doesn't touch FWAToken.
 contract FWAWhitelistTest is Test {
     FWA pool;
-    MockVRFCoordinator wrapper;
+    MockEntropy wrapper;
     FWAWhitelist wl;
     MockERC721 ttt; // stands in for Ten Thousand Tokens
     MockERC721 nft; // an arbitrary collection seeking whitelisting
@@ -25,8 +25,8 @@ contract FWAWhitelistTest is Test {
     address rando = makeAddr("rando");
 
     function setUp() public {
-        wrapper = new MockVRFCoordinator();
-        pool = new FWA(address(wrapper), 1, bytes32(0));
+        wrapper = new MockEntropy();
+        pool = new FWA(address(wrapper), wrapper.provider());
 
         ttt = new MockERC721();
         nft = new MockERC721();
@@ -84,7 +84,7 @@ contract FWAWhitelistTest is Test {
     }
 
     function test_SetFWA_OnlyOwnerAndNonZero() public {
-        FWA fresh = new FWA(address(wrapper), 1, bytes32(0));
+        FWA fresh = new FWA(address(wrapper), wrapper.provider());
         wl.setFWA(address(fresh));
         assertEq(wl.fwa(), address(fresh));
 

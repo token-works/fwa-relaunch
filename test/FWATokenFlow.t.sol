@@ -17,7 +17,7 @@ import {FWAToken, POOL_TICK_SPACING} from "../src/FWAToken.sol";
 import {FWATokenHook} from "../src/FWATokenHook.sol";
 import {TokenPosmHelper} from "./support/TokenPosmHelper.sol";
 import {MockERC721} from "../lib/solady/test/utils/mocks/MockERC721.sol";
-import {MockVRFCoordinator} from "./FWA.t.sol";
+import {MockEntropy} from "./FWA.t.sol";
 
 /// @dev Integration tests for the three FWAToken mechanisms wired into FWA against a real v4 pool.
 contract FWATokenFlowTest is Deployers, TokenPosmHelper {
@@ -28,7 +28,7 @@ contract FWATokenFlowTest is Deployers, TokenPosmHelper {
     uint256 constant PURCHASER_BUCKET = 150_000_000 ether;
 
     FWA pool;
-    MockVRFCoordinator wrapper;
+    MockEntropy wrapper;
     MockERC721 nft;
     FWAToken token;
     FWATokenHook hook;
@@ -42,7 +42,7 @@ contract FWATokenFlowTest is Deployers, TokenPosmHelper {
     uint256 nextTokenId = 1;
 
     /// @dev Mirrors the removed FWA.quoteAcquisitionPriceBatch (dropped for bytecode size):
-    /// count * (acquisitionFee + vrfServiceFee).
+    /// count * (acquisitionFee + entropyFee).
     function _quoteBatch(uint256 count) internal view returns (uint256) {
         (,, uint256 total) = pool.quoteAcquisitionPrice();
         return count * total;
@@ -94,8 +94,8 @@ contract FWATokenFlowTest is Deployers, TokenPosmHelper {
         token.launch{value: 2}(SQRT_PRICE_1_1, TickMath.minUsableTick(POOL_TICK_SPACING), int24(0));
 
         // --- FWA + VRF, wired to FWAToken ---
-        wrapper = new MockVRFCoordinator();
-        pool = new FWA(address(wrapper), 1, bytes32(0));
+        wrapper = new MockEntropy();
+        pool = new FWA(address(wrapper), wrapper.provider());
         pool.setBool(FWAConfigKeys.WHITELIST_ENABLED, false);
         pool.setUint(FWAConfigKeys.TOP_LISTING_SHARE_BPS, 0); // isolate the FWAToken mechanics from the top topListingShare
 
@@ -144,12 +144,11 @@ contract FWATokenFlowTest is Deployers, TokenPosmHelper {
         vm.prank(purchaserA);
         uint256 reqId = pool.acquire{value: total}(0, 0);
 
-        uint256[] memory words = new uint256[](1);
-        words[0] = 0; // acquisitions a listing (incl. the top) -> heaviest fulfill path
-
+        // random word 0: acquisitions a listing (incl. the top) -> heaviest fulfill path
+        address prov = wrapper.provider();
         vm.prank(address(wrapper));
         uint256 g = gasleft();
-        pool.rawFulfillRandomWords(reqId, words);
+        pool._entropyCallback(uint64(reqId), prov, bytes32(0));
         uint256 used = g - gasleft();
         emit log_named_uint("fulfill callback gas (FWAToken wired)", used);
 
@@ -185,12 +184,10 @@ contract FWATokenFlowTest is Deployers, TokenPosmHelper {
         vm.prank(purchaserA);
         uint256 reqId = pool.acquire{value: sent}(0, 0);
 
-        uint256[] memory words = new uint256[](1);
-        words[0] = 0;
-
+        address prov2 = wrapper.provider();
         vm.prank(address(wrapper));
         uint256 g = gasleft();
-        pool.rawFulfillRandomWords(reqId, words);
+        pool._entropyCallback(uint64(reqId), prov2, bytes32(0));
         uint256 used = g - gasleft();
         emit log_named_uint("fulfill callback gas (max staging drain)", used);
 

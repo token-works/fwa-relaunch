@@ -10,13 +10,12 @@ pragma solidity ^0.8.24;
 ///         dispatchers so the emitted `ConfigSet(key, value)` event is unambiguous for indexers.
 library FWAConfigKeys {
     // --- setUint (uint256 value) ---
+    // Keys 2-7 and 24 were the Chainlink VRF subscription knobs (sub id, service-fee pricing,
+    // auto-top-up, request confirmations, key hash). They are RETIRED under Pyth Entropy — the
+    // per-request fee is quoted live from the Entropy contract and there is no confirmations
+    // concept — and their numeric values are left unassigned so historical `ConfigSet` logs
+    // stay unambiguous.
     uint256 internal constant CALLBACK_GAS_LIMIT = 1;
-    uint256 internal constant VRF_SUB_ID = 2;
-    uint256 internal constant VRF_SERVICE_GAS_ESTIMATE = 3;
-    uint256 internal constant VRF_SERVICE_MARGIN_BPS = 4;
-    uint256 internal constant VRF_SERVICE_FLAT_WEI = 5;
-    uint256 internal constant VRF_AUTO_TOPUP_THRESHOLD = 6;
-    uint256 internal constant REQUEST_CONFIRMATIONS = 7;
     uint256 internal constant ACTIVATION_DELAY_BLOCKS = 8;
     uint256 internal constant MAX_CALLBACK_DELAY_BLOCKS = 9;
     uint256 internal constant MAX_ACTIVATIONS_PER_CALLBACK = 10;
@@ -33,7 +32,6 @@ library FWAConfigKeys {
     uint256 internal constant FINALIZE_WINDOW = 21;
     uint256 internal constant MIN_BACKING = 22;
     uint256 internal constant PROTOCOL_FEE_TO_TOKEN_BPS = 23;
-    uint256 internal constant VRF_KEY_HASH = 24;
     uint256 internal constant MAX_STAGED_LISTINGS = 25;
 
     // --- setBool (bool value) ---
@@ -44,7 +42,10 @@ library FWAConfigKeys {
     uint256 internal constant ACCEPT_BID_AS_TOKENS_ENABLED = 44;
 
     // --- setAddr (address value) ---
-    uint256 internal constant VRF_COORDINATOR = 60;
+    // Key 60 was VRF_COORDINATOR in the Chainlink build; it is reused for the Pyth Entropy
+    // contract (same role: the randomness source / sole callback authority).
+    uint256 internal constant ENTROPY = 60;
     uint256 internal constant PAYOUT_ADDRESS = 61;
     uint256 internal constant WHITELIST_MANAGER = 62;
+    uint256 internal constant ENTROPY_PROVIDER = 63;
 }

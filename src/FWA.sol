@@ -8,15 +8,17 @@ import {ReentrancyGuard} from "solady/src/utils/ReentrancyGuard.sol";
 import {SafeTransferLib} from "solady/src/utils/SafeTransferLib.sol";
 import {FixedPointMathLib} from "solady/src/utils/FixedPointMathLib.sol";
 
-// Chainlink VRF v2.5 — SUBSCRIPTION model. We do NOT inherit `VRFConsumerBaseV2Plus`: it declares a
-// non-virtual `rawFulfillRandomWords` (so its callback can't be re-authorized) and pulls in Chainlink's
-// `ConfirmedOwner`, which would clash with Solady's `Ownable`. Instead FWA hand-rolls the minimal consumer
-// glue below (coordinator storage + a coordinator-only `rawFulfillRandomWords`), keeping Solady ownership
-// and a single VRF path. Subscription is used over direct funding because the wrapper's real mainnet
-// callback latency (median 7, p95 46, max 102 blocks) both trips the pool's slippage guard constantly and
-// breaks the late-callback anti-steering window; subscription callbacks land within ~5-7 blocks.
-import {IVRFCoordinatorV2Plus} from "@chainlink/contracts/src/v0.8/vrf/dev/interfaces/IVRFCoordinatorV2Plus.sol";
-import {VRFV2PlusClient} from "@chainlink/contracts/src/v0.8/vrf/dev/libraries/VRFV2PlusClient.sol";
+// Pyth Entropy V2 — PER-REQUEST fee model. FWA inherits the vendored `IEntropyConsumer` base (an
+// abstract contract with no ownership baggage, so it coexists with Solady's `Ownable`): Entropy calls
+// its `_entropyCallback`, which authenticates `msg.sender == getEntropy()` and dispatches to our
+// internal `entropyCallback`. Unlike Chainlink VRF's subscription model, each request pays the
+// provider's live fee (`getFeeV2`) as msg.value at request time — there is no subscription to fund and
+// no service-fee reserve. Entropy has NO minimum-confirmations concept: the provider's reveal can land
+// as early as the request block itself, so the anti-steering windows below treat the "no word before C
+// blocks" constant as C = 0 (see `_checkWindowInvariants`). The vendored SDK files are byte-identical
+// to upstream pyth-network/pyth-crosschain `entropy_sdk/solidity`.
+import {IEntropyV2} from "./vendor/pyth-entropy/IEntropyV2.sol";
+import {IEntropyConsumer} from "./vendor/pyth-entropy/IEntropyConsumer.sol";
 
 // Uniswap v4 — FWA buys FWAToken for purchasers by driving the ETH/FWAToken pool directly (as an unlock
 // callback), exactly like FWAToken's own buyback path. FWAToken, its hook and pool live in src/FWAToken.sol.
@@ -42,7 +44,7 @@ interface ITokenBurnable {
 ///         sets the listing's selection weight INVERSELY (weight is `NUM / backing`, so a
 ///         lightly-backed listing is selected more often and a richly-backed one less often), and it
 ///         funds an irrevocable standing bid from the depositor to reacquire the NFT. A purchaser
-///         pays an expected-value-priced acquisition fee for a Chainlink VRF draw that allocates one
+///         pays an expected-value-priced acquisition fee for a Pyth Entropy draw that allocates one
 ///         randomly selected listing in proportion to its weight. The purchaser then either keeps
 ///         the NFT or accepts the depositor's standing bid — selling the NFT back to its depositor
 ///         for the escrowed ETH. The two outcomes are mutually exclusive: a purchaser can never
@@ -69,10 +71,10 @@ interface ITokenBurnable {
 ///        Richly-backed listings also have low (inverse) weight, so they are allocated rarely and
 ///        hold the top slot longer, compounding the incentive for the highest-committed backers.
 ///      Selection runs in O(TREE_DEPTH) via a sparse segment tree over active listing slots.
-///      Uses Chainlink VRF v2.5 SUBSCRIPTION (native payment): an owner-managed subscription pays the
-///      fulfillment gas, and the purchaser pays a `vrfServiceFee` out of `msg.value` that self-funds the
-///      subscription — so an acquisition never draws down escrowed backing or fees.
-contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
+///      Uses Pyth Entropy V2 (per-request native fee): each acquisition forwards the provider's live
+///      `getFeeV2` quote out of `msg.value` straight to the Entropy contract — so an acquisition never
+///      draws down escrowed backing or fees, and there is no subscription or reserve to keep solvent.
+contract FWA is Ownable, ReentrancyGuard, IUnlockCallback, IEntropyConsumer {
     using CurrencySettler for Currency;
 
     /*//////////////////////////////////////////////////////////////
@@ -87,7 +89,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         Settled,
         // A deposit made while an acquisition was pending: escrowed but NOT yet in the selection
         // pool. It matures into `Active` after `activationDelayBlocks` via the FIFO staging queue,
-        // so a deposit can never be informed by an in-flight VRF word. Appended last so the numeric
+        // so a deposit can never be informed by an in-flight entropy word. Appended last so the numeric
         // values of the pre-existing states stay stable for indexers.
         Staged
     }
@@ -171,127 +173,95 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
     uint256 internal constant SCALE = 1e36;
 
     /*//////////////////////////////////////////////////////////////
-                              VRF CONFIG
+                            ENTROPY CONFIG
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Chainlink VRF v2.5 coordinator. FWA requests randomness against `vrfSubId` and the
-    ///         coordinator calls `rawFulfillRandomWords` back (the only authorized caller). Owner-settable
-    ///         (`setAddr(VRF_COORDINATOR)`) so a Chainlink coordinator migration can be followed without redeploy.
-    IVRFCoordinatorV2Plus internal s_vrfCoordinator;
+    /// @notice Pyth Entropy V2 contract. FWA requests randomness via `requestV2` (paying the live
+    ///         `getFeeV2` quote per request) and Entropy calls `_entropyCallback` back (authenticated
+    ///         against this address by the inherited `IEntropyConsumer` base). Owner-settable
+    ///         (`setAddr(ENTROPY)`) so an Entropy migration can be followed without redeploy — note a
+    ///         swap strands in-flight requests (their callbacks fail the new-address auth) until they
+    ///         resolve through the permissionless `cancelAcquisition` timeout.
+    IEntropyV2 internal s_entropy;
 
-    /// @notice The VRF subscription that pays fulfillment gas. Owned by an EOA/multisig (which runs
-    ///         `createSubscription`/`addConsumer` and can cancel/recover); FWA only funds it via the
-    ///         permissionless `fundSubscriptionWithNative`, self-funded from the collected `vrfServiceFee`.
-    uint256 internal vrfSubId;
+    /// @notice The Entropy provider FWA pins its requests to. Requests name this provider explicitly in
+    ///         `requestV2(provider, gasLimit)` and the callback re-checks the provider recorded per
+    ///         request, so a provider migration can never cross-deliver. Owner-settable
+    ///         (`setAddr(ENTROPY_PROVIDER)`).
+    address internal s_entropyProvider;
 
-    /// @notice VRF gas lane (key hash) selecting the price ceiling for requests. Owner-settable.
-    bytes32 internal vrfKeyHash;
-
-    /// @notice Number of random words requested per acquisition.
-    uint32 internal constant NUM_WORDS = 1;
-
-    /// @notice Gas limit for the VRF fulfillment callback. `fulfillRandomWords` is fixed-depth (no
+    /// @notice Gas limit for the Entropy fulfillment callback. `_fulfill` is fixed-depth (no
     ///         unbounded loops — the O(TREE_DEPTH) selection walk plus fee/top/FWAToken settlement), but
     ///         the FIRST acquisition pays cold-storage (zero->nonzero SSTORE) costs that in-memory unit
-    ///         benchmarks warm away: a real Sepolia-fork execution with FWAToken wired measured ~578k gas
-    ///         (vs ~266k warm). The limit MUST clear that or the coordinator's callback runs out of
+    ///         benchmarks warm away: a real fork execution with FWAToken wired measured ~578k gas
+    ///         (vs ~266k warm). The limit MUST clear that or the provider's callback runs out of
     ///         gas and the acquisition is never recorded (a silently-lost acquisition).
-    /// @dev    Set to 1,300,000 because `fulfillRandomWords` force-drains the staging queue (up to
+    /// @dev    Set to 1,300,000 because `_fulfill` force-drains the staging queue (up to
     ///         `maxActivationsPerCallback` segment-tree inserts, each ~104k gas) before selection. Sized
     ///         for the worst honored callback ≈ cold base (~578k) + `maxActivationsPerCallback`(3) × ~104k
     ///         ≈ 890k, leaving ~40% headroom. The drain is additionally bounded by a `gasleft()` reserve
-    ///         so selection + settlement + FWAToken accounting always finish. Under the SUBSCRIPTION model
-    ///         the coordinator bills the subscription only the ACTUAL gas used (not this limit), so a
-    ///         generous limit is not paid for per request — but it MUST stay ≤ the coordinator's
-    ///         `maxGasLimit` on the target chain (2,500,000 on mainnet). Owner-adjustable.
+    ///         so selection + settlement + FWAToken accounting always finish. Under Entropy the fee the
+    ///         purchaser pays scales with this limit (`getFeeV2(provider, gasLimit)`), and Entropy rounds
+    ///         it up to a multiple of 10k and floors it at the provider's default limit — it MUST stay ≤
+    ///         the provider's configured max gas limit on the target chain. Owner-adjustable.
     uint32 public callbackGasLimit = 1_300_000;
 
-    /// @notice Block confirmations the coordinator waits before responding. Floored at
-    ///         `MIN_REQUEST_CONFIRMATIONS` (3) — this is both the Chainlink mainnet minimum and the
-    ///         security axiom the anti-steering window relies on (no VRF word can exist before
-    ///         `requestBlock + requestConfirmations`); see `_checkWindowInvariants`.
-    uint16 internal requestConfirmations = 3;
-
-    /// @notice Floor on `requestConfirmations`. It is the security axiom — no VRF word can exist before
-    ///         this many blocks — so the setters never let it drop below the Chainlink minimum of 3.
-    uint256 internal constant MIN_REQUEST_CONFIRMATIONS = 3;
-
-    /*//////////////////////////////////////////////////////////////
-                          VRF SERVICE FEE (SUBSCRIPTION)
-    //////////////////////////////////////////////////////////////*/
-
-    /// @notice Gas figure the purchaser's `vrfServiceFee` is priced on — the EXPECTED real fulfillment
-    ///         cost (~700k), NOT `callbackGasLimit`. The coordinator bills the subscription only the actual
-    ///         gas used (~270-550k), so pricing on a padded expected-actual with a margin reliably
-    ///         over-collects vs the real charge, keeping the subscription solvent. Owner-adjustable.
-    uint256 internal vrfServiceGasEstimate = 700_000;
-
-    /// @notice Margin over raw gas cost in the `vrfServiceFee`, in bps. Sits at/above the coordinator's
-    ///         native premium (24% on mainnet) so the collected fee covers premium + flat fee + buffer.
-    uint256 internal vrfServiceMarginBps = 3_000; // 30%
-
-    /// @notice Flat wei component of the `vrfServiceFee`, covering the coordinator's fixed native flat fee
-    ///         (which does not scale with gas). Owner-adjustable; `0` disables the flat component.
-    uint256 internal vrfServiceFlatWei;
-
-    /// @notice ETH collected from purchasers' VRF service fees, held to refill the subscription via
-    ///         `topUpSubscription`. Tracked separately from escrowed backing/fees so it is never
-    ///         commingled with the per-listing solvency pool.
-    uint256 public vrfReserve;
-
-    /// @notice Auto-forward `vrfReserve` into the subscription from within `acquire` once it reaches this
-    ///         threshold, so the sub self-funds without an owner transaction. `0` disables auto-forward
-    ///         (the permissionless `topUpSubscription` can still be called). Owner-adjustable.
-    uint256 internal vrfAutoTopUpThreshold = 0.05 ether;
+    /// @notice Entropy provider recorded for each request at request time. The callback requires the
+    ///         delivering provider to match, so sequence numbers can never collide across a provider
+    ///         migration (Entropy sequence numbers are only unique per provider).
+    mapping(uint256 requestId => address provider) public acquisitionProvider;
 
     /*//////////////////////////////////////////////////////////////
                             ACQUISITION WINDOWS
     //////////////////////////////////////////////////////////////*/
 
     /// @notice Blocks a deposit made while an acquisition is pending must age in the FIFO staging
-    ///         queue before it joins the selection pool (D). A VRF word for request `r` cannot exist
-    ///         before `r + requestConfirmations`, so a word-informed deposit matures no earlier than
-    ///         `r + requestConfirmations + activationDelayBlocks`, strictly later than the latest
-    ///         callback any honored acquisition can have (`r + maxCallbackDelayBlocks`). That gap is
-    ///         the reorg safety margin. Owner-adjustable; the setters keep
-    ///         `maxCallbackDelayBlocks < requestConfirmations + activationDelayBlocks`.
+    ///         queue before it joins the selection pool (D). Pyth Entropy has no minimum-confirmations
+    ///         floor — a provider reveal for request `r` can land as early as block `r` itself (C = 0) —
+    ///         so a word-informed deposit made at earliest in the reveal block `w >= r` matures at
+    ///         `w + activationDelayBlocks`, strictly later than the latest callback any honored
+    ///         acquisition can have (`r + maxCallbackDelayBlocks`) as long as
+    ///         `maxCallbackDelayBlocks < activationDelayBlocks`. That gap is the safety margin.
+    ///         Owner-adjustable; the setters keep `maxCallbackDelayBlocks < activationDelayBlocks`.
     uint256 public activationDelayBlocks = 10;
 
-    /// @notice A VRF callback landing more than this many blocks after its request is gracefully
+    /// @notice An Entropy callback landing more than this many blocks after its request is gracefully
     ///         refunded instead of paid out (R) — the "late-callback refund". Bounds when a callback
     ///         can still steer: past `requestBlock + R` a callback is dead, which is what lets the
     ///         exit gate reopen without waiting for callbacks to actually land. Must stay strictly
-    ///         below `requestConfirmations + activationDelayBlocks` (enforced in the setters) so no
-    ///         honored callback can ever observe a word-informed staging activation.
+    ///         below `activationDelayBlocks` (enforced in the setters, with C = 0 — no confirmations
+    ///         floor exists under Entropy) so no honored callback can ever observe a word-informed
+    ///         staging activation.
     uint256 public maxCallbackDelayBlocks = 8;
 
-    /// @notice Hard ceiling on staging activations drained inside a single `fulfillRandomWords`
+    /// @notice Hard ceiling on staging activations drained inside a single `_fulfill`
     ///         callback. The drain also stops on a `gasleft()` reserve, so this is only a backstop.
     ///         If a block-matured staged entry still remains after the drain, the acquisition is
     ///         refunded (backlog refund) rather than selecting against a half-swept pool. Owner-adjustable.
-    ///         Kept low (3) to hold `callbackGasLimit` — and thus the per-request VRF fee the purchaser
-    ///         pays — tight; `acquire`/`acquireBatch` pre-drain the queue, so the callback rarely drains
-    ///         anything and a backlog beyond this bound is only reachable under deliberate stuffing.
+    ///         Kept low (3) to hold `callbackGasLimit` — and thus the per-request Entropy fee the
+    ///         purchaser pays — tight; `acquire`/`acquireBatch` pre-drain the queue, so the callback
+    ///         rarely drains anything and a backlog beyond this bound is only reachable under
+    ///         deliberate stuffing.
     uint256 internal maxActivationsPerCallback = 3;
 
-    /// @notice Gas the staging drain leaves unspent when invoked inside the VRF callback, reserved so
-    ///         the remainder of `fulfillRandomWords` (selection walk + fee/top/FWAToken settlement, or a
+    /// @notice Gas the staging drain leaves unspent when invoked inside the Entropy callback, reserved
+    ///         so the remainder of `_fulfill` (selection walk + fee/top/FWAToken settlement, or a
     ///         refund) always completes. A staged activation is a full O(TREE_DEPTH) tree insert plus
     ///         accumulator work; worst-case fresh-subtree inserts run into the low hundreds of thousands
     ///         of gas, and the baseline callback tail measured ~578k, so ~800k of headroom keeps the
     ///         drain from starving the settlement it precedes.
     uint256 internal constant STAGING_DRAIN_GAS_RESERVE = 800_000;
 
-    /// @notice Number of acquisitions whose VRF callback has not yet resolved. Incremented per request
-    ///         and decremented on every terminal callback outcome and on `cancelAcquisition`, so it is
-    ///         exactly the count of live VRF words. `0` means no word can exist — the fast path that
-    ///         lets deposits activate inline and exits/re-prices settle instantly.
+    /// @notice Number of acquisitions whose Entropy callback has not yet resolved. Incremented per
+    ///         request and decremented on every terminal callback outcome and on `cancelAcquisition`, so
+    ///         it is exactly the count of live requests. `0` means no word can exist — the fast path
+    ///         that lets deposits activate inline and exits/re-prices settle instantly.
     uint256 public pendingAcquisitionCount;
 
-    /// @notice A pending acquisition whose VRF callback has not landed within this many blocks of the
-    ///         request becomes cancellable, refunding the purchaser's escrowed acquisition fee. Bounded
-    ///         below by `requestConfirmations` so an acquisition can never be cancelled before a
-    ///         legitimate callback could realistically arrive. Owner-adjustable.
+    /// @notice A pending acquisition whose Entropy callback has not landed within this many blocks of
+    ///         the request becomes cancellable, refunding the purchaser's escrowed acquisition fee.
+    ///         Bounded below by `maxCallbackDelayBlocks` (strictly: T > R) so a cancellable request is
+    ///         always already refund-only. Owner-adjustable.
     uint256 public selectionTimeoutBlocks = 30;
 
     /// @notice Upper bound on the configurable block windows, ≈ 1 day at 12s blocks, so none of the
@@ -342,7 +312,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
     uint256 internal surchargeBps = 1_000; // 10%
 
     /// @notice Max allowed drift, in bps, between the acquisition fee escrowed at request time and the
-    ///         live acquisition fee when the VRF callback lands. If the pool's price has moved more than
+    ///         live acquisition fee when the Entropy callback lands. If the pool's price has moved more than
     ///         this in EITHER direction, the acquisition is refunded instead of paid out — preventing a
     ///         thin pool from being drained by concurrent acquisitions that lock in a stale cheap price.
     uint256 public selectionSlippageBps = 500; // 5%
@@ -747,12 +717,12 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
 
     /// @dev A single-value owner-config change (`setUint`/`setBool`/`setAddr`). `key` is a
     ///      `FWAConfigKeys` constant (globally unique across the three dispatchers); bools encode
-    ///      as 0/1, addresses as `uint256(uint160(a))`, the VRF key hash as `uint256(keyHash)`.
+    ///      as 0/1, addresses as `uint256(uint160(a))`.
     event ConfigSet(uint256 indexed key, uint256 value);
-    /// @dev A purchaser paid `amount` wei of VRF service fee, escrowed in `vrfReserve` to refill the sub.
-    event VrfServiceFeePaid(address indexed purchaser, uint256 amount);
-    /// @dev `amount` wei of accumulated VRF service fees was pushed into the subscription's native balance.
-    event SubscriptionFunded(uint256 indexed subId, uint256 amount);
+    /// @dev A purchaser paid `amount` wei of Entropy request fee, forwarded straight to the Entropy
+    ///      contract with the request (non-refundable — it is sunk with Pyth even if the acquisition
+    ///      is later cancelled or refunded).
+    event EntropyFeePaid(address indexed purchaser, uint256 amount);
     event CollectionWhitelistSet(address indexed collection, bool allowed);
 
     /// @dev Protocol fee accrued (from an acquisition, a claim, or an unallocated distribution).
@@ -836,8 +806,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
     error SlippageBuy();
     error NotPoolManager();
     error NotToken();
-    error OnlyCoordinator();
-    error NoVrfReserve();
+    error RequestCollision();
     error EpochNotEmpty();
     error AcceptBidAsTokensDisabled();
     // `Unauthorized()` is inherited from Solady's Ownable.
@@ -846,15 +815,14 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
                               CONSTRUCTOR
     //////////////////////////////////////////////////////////////*/
 
-    /// @param coordinator Chainlink VRF v2.5 coordinator for the target chain.
-    /// @param subId       The VRF subscription that pays fulfillment gas (owned by an EOA/multisig; the
-    ///                    owner must `addConsumer(subId, address(this))` before acquisitions can settle).
-    /// @param keyHash     The VRF gas lane (price ceiling) for requests.
-    constructor(address coordinator, uint256 subId, bytes32 keyHash) {
-        if (coordinator == address(0)) revert InvalidConfig();
-        s_vrfCoordinator = IVRFCoordinatorV2Plus(coordinator);
-        vrfSubId = subId;
-        vrfKeyHash = keyHash;
+    /// @param entropy  Pyth Entropy V2 contract for the target chain (see
+    ///                 https://docs.pyth.network/entropy/contract-addresses).
+    /// @param provider The Entropy provider to pin requests to (typically the chain's default
+    ///                 provider, `entropy.getDefaultProvider()`).
+    constructor(address entropy, address provider) {
+        if (entropy == address(0) || provider == address(0)) revert InvalidConfig();
+        s_entropy = IEntropyV2(entropy);
+        s_entropyProvider = provider;
 
         _initializeOwner(msg.sender);
         payoutAddress = msg.sender; // default the fee destination to the deployer
@@ -863,12 +831,8 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         // without a contract read at the deploy block. (Solady's _initializeOwner already
         // logged OwnershipTransferred for the owner.) Constructor code is initcode-only, so
         // these emits cost no runtime bytecode.
-        emit ConfigSet(FWAConfigKeys.VRF_COORDINATOR, uint256(uint160(coordinator)));
-        emit ConfigSet(FWAConfigKeys.VRF_SUB_ID, subId);
-        emit ConfigSet(FWAConfigKeys.VRF_KEY_HASH, uint256(keyHash));
-        emit ConfigSet(FWAConfigKeys.VRF_SERVICE_GAS_ESTIMATE, vrfServiceGasEstimate);
-        emit ConfigSet(FWAConfigKeys.VRF_SERVICE_MARGIN_BPS, vrfServiceMarginBps);
-        emit ConfigSet(FWAConfigKeys.VRF_SERVICE_FLAT_WEI, vrfServiceFlatWei);
+        emit ConfigSet(FWAConfigKeys.ENTROPY, uint256(uint160(entropy)));
+        emit ConfigSet(FWAConfigKeys.ENTROPY_PROVIDER, uint256(uint160(provider)));
         emit ConfigSet(FWAConfigKeys.SURCHARGE_BPS, surchargeBps);
         emit ConfigSet(FWAConfigKeys.SETTLEMENT_DISCOUNT_BPS, settlementDiscountBps);
         emit ConfigSet(FWAConfigKeys.OWNER_ACQUISITION_FEE_BPS, ownerAcquisitionFeeBps);
@@ -877,7 +841,6 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         emit ConfigSet(FWAConfigKeys.FINALIZE_WINDOW, finalizeWindow);
         emit ConfigSet(FWAConfigKeys.MIN_BACKING, minBacking);
         emit ConfigSet(FWAConfigKeys.CALLBACK_GAS_LIMIT, callbackGasLimit);
-        emit ConfigSet(FWAConfigKeys.REQUEST_CONFIRMATIONS, requestConfirmations);
         emit ConfigSet(FWAConfigKeys.ACTIVATION_DELAY_BLOCKS, activationDelayBlocks);
         emit ConfigSet(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, maxCallbackDelayBlocks);
         emit ConfigSet(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, maxActivationsPerCallback);
@@ -982,7 +945,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         });
         listingSqrtBacking[listingId] = sqrtValue;
 
-        // Fast path: with no acquisition pending, no VRF word can exist, so this deposit cannot be
+        // Fast path: with no acquisition pending, no entropy word can exist, so this deposit cannot be
         // word-informed — activate it into the selection pool immediately, exactly as before. (Flush any
         // already-matured staged entries first so FIFO order holds: older listings go live before this
         // fresh one.) While an acquisition IS pending, park the deposit in the FIFO staging queue to
@@ -1032,7 +995,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
 
     /// @notice Permissionlessly activate matured staged listings from the head of the FIFO queue, up to
     ///         `maxCount`. Prefix-only (no per-listing selection): no one can choose WHICH matured listing
-    ///         goes live, so activation can never be used to steer a known VRF word. Anyone may call it to
+    ///         goes live, so activation can never be used to steer a known entropy word. Anyone may call it to
     ///         keep the queue short — the depositor whose listing has matured, a keeper, or a purchaser.
     function activateListings(uint256 maxCount) external nonReentrant {
         _drainStaging(maxCount);
@@ -1090,7 +1053,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
     /// @dev Activate matured staged listings from the head of the FIFO, up to `maxCount` and while a gas
     ///      reserve remains. Maturity is BLOCK-BASED ONLY (`block.number >= stagedAt + activationDelayBlocks`).
     ///      The `pendingAcquisitionCount == 0` fast path is deliberately NOT a maturity condition here: in
-    ///      the VRF callback (which decrements the count, possibly to 0, before draining) that shortcut
+    ///      the Entropy callback (which decrements the count, possibly to 0, before draining) that shortcut
     ///      would activate a still-immature, possibly word-informed listing and re-open steering. Returns
     ///      `false` if a block-matured entry remains undrained (bound or gas exhausted) — the callback
     ///      turns that into a backlog refund so selection is always against a fully-swept matured prefix.
@@ -1158,7 +1121,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
 
     /// @dev The exit gate. Withdrawing an active listing or re-pricing one changes `totalWeight` and the
     ///      tree, so it can steer a live acquisition. It is blocked whenever an HONORABLE (still-payable)
-    ///      VRF word could exist: an acquisition is pending AND we are within `maxCallbackDelayBlocks` of
+    ///      entropy word could exist: an acquisition is pending AND we are within `maxCallbackDelayBlocks` of
     ///      the most recent request. Every pending request has `requestBlock <= lastSelectionBlock`, so
     ///      once `block.number > lastSelectionBlock + maxCallbackDelayBlocks` all of them are already
     ///      refund-only (the late-callback refund) and an exit can no longer affect any honored
@@ -1184,7 +1147,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
 
     function withdrawListing(uint256 listingId) external nonReentrant {
         // Exit gate: a withdrawal removes weight from the tree, which could steer a live acquisition, so
-        // it is blocked while an honorable VRF word could still exist (see `_requireExitUnlocked`).
+        // it is blocked while an honorable entropy word could still exist (see `_requireExitUnlocked`).
         _requireExitUnlocked();
 
         Listing storage listing = _activeOwned(listingId);
@@ -1237,7 +1200,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         // Increases add capital (deposit-like): halted in emergency withdraw-only mode.
         if (newBacking > oldBacking && withdrawOnly) revert WithdrawOnlyActive();
         // Exit gate: a re-price in EITHER direction moves this listing's weight and the pool value a
-        // pending purchaser paid against, so — like a withdrawal — it is blocked while an honorable VRF
+        // pending purchaser paid against, so — like a withdrawal — it is blocked while an honorable
         // word could still exist.
         _requireExitUnlocked();
 
@@ -1347,17 +1310,14 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
                              REQUEST A ACQUISITION
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice The VRF service fee, in wei, a purchaser pays per acquisition. Under the subscription
-    ///         model the coordinator bills the owner's subscription for the fulfillment gas; this fee
-    ///         recoups that (and self-funds the sub via `vrfReserve` → `topUpSubscription`). Priced on the
-    ///         EXPECTED fulfillment gas (`vrfServiceGasEstimate`, ~700k) rather than the full
-    ///         `callbackGasLimit`, plus a margin covering the coordinator's native premium + flat fee, so
-    ///         it is cheaper than the old direct-funding price (which billed the whole limit) while still
-    ///         over-collecting vs the actual per-request charge.
-    /// @dev Relies on `tx.gasprice`, so an off-chain caller should query this via an `eth_call` that sets
-    ///      the gas price it intends to use for the real request.
-    function vrfServiceFee() public view returns (uint256) {
-        return vrfServiceGasEstimate * tx.gasprice * (BPS + vrfServiceMarginBps) / BPS + vrfServiceFlatWei;
+    /// @notice The Entropy request fee, in wei, a purchaser pays per acquisition. This is the pinned
+    ///         provider's LIVE quote for a callback at `callbackGasLimit` — it is forwarded straight to
+    ///         the Entropy contract with the request (Pyth does not refund excess, so exactly this
+    ///         amount is sent). The quote can move between the purchaser's read and their transaction
+    ///         landing; `acquire` refunds any overpayment above the live cost, so callers should send a
+    ///         small buffer.
+    function entropyFee() public view returns (uint256) {
+        return uint256(s_entropy.getFeeV2(s_entropyProvider, callbackGasLimit));
     }
 
     /// @notice The expected-value-based fee an acquisition costs the depositor pool right now. With
@@ -1370,24 +1330,25 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         return ev * (BPS + surchargeBps) / BPS;
     }
 
-    /// @notice Quote the full native cost of an acquisition: the depositor pool fee plus the VRF service fee.
+    /// @notice Quote the full native cost of an acquisition: the depositor pool fee plus the Entropy
+    ///         request fee.
     /// @return fee The depositor pool fee.
-    /// @return vrf The VRF service fee (recoups the subscription's fulfillment gas).
-    /// @return total `fee + vrf`, the minimum `msg.value` for `acquire`.
-    function quoteAcquisitionPrice() external view returns (uint256 fee, uint256 vrf, uint256 total) {
+    /// @return entropy The Entropy request fee (paid through to Pyth with the request).
+    /// @return total `fee + entropy`, the minimum `msg.value` for `acquire`.
+    function quoteAcquisitionPrice() external view returns (uint256 fee, uint256 entropy, uint256 total) {
         fee = acquisitionFee();
-        vrf = vrfServiceFee();
-        total = fee + vrf;
+        entropy = entropyFee();
+        total = fee + entropy;
     }
 
-    /// @notice Pay for and request a VRF acquisition against the current listing pool. Send at least
+    /// @notice Pay for and request an Entropy acquisition against the current listing pool. Send at least
     ///         `quoteAcquisitionPrice().total`; any excess is refunded. Acquisitions are fully concurrent —
     ///         multiple may be in flight at once — and each opens a withdrawal-lock window so
     ///         the pool can't be drained before its callback lands.
     /// @dev The acquisition fee is escrowed in the acquisition, not distributed yet: it is distributed to
     ///      depositors (by EV contribution against the pool at fulfillment) only when the acquisition
     ///      settles, or refunded to the purchaser if the acquisition is cancelled or lands on an empty
-    ///      pool. The VRF fee is paid through to the wrapper out of `msg.value`, so an acquisition
+    ///      pool. The Entropy fee is paid through to Pyth out of `msg.value`, so an acquisition
     ///      never dips into escrowed backing or fees.
     /// @param maxAcquisitionFee Slippage guard: revert if the pool fee exceeds this. `0` disables
     ///        the check. Protects the purchaser from a deposit front-running the request and
@@ -1407,8 +1368,8 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
 
         uint256 fee = _validateAcquisition(maxAcquisitionFee, minWeightedValue);
 
-        uint256 vrf = vrfServiceFee();
-        uint256 cost = fee + vrf;
+        uint256 entropyFeeWei = entropyFee();
+        uint256 cost = fee + entropyFeeWei;
         if (msg.value < cost) revert InsufficientPayment();
 
         // Arm the exit gate (via `lastSelectionBlock`) and record the live word. Acquisitions are
@@ -1416,21 +1377,17 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         lastSelectionBlock = block.number;
         pendingAcquisitionCount += 1;
 
-        // Escrow the VRF service fee into the reserve that refills the subscription.
-        vrfReserve += vrf;
-        emit VrfServiceFeePaid(msg.sender, vrf);
+        emit EntropyFeePaid(msg.sender, entropyFeeWei);
 
-        requestId = _openAcquisition(fee);
+        requestId = _openAcquisition(fee, entropyFeeWei);
 
-        _maybeAutoTopUp();
-
-        // Refund any overpayment above the pool fee + VRF service fee.
+        // Refund any overpayment above the pool fee + Entropy request fee.
         _refund(msg.value - cost);
     }
 
-    /// @notice Acquisition `count` times in one call: fires `count` independent VRF requests (one callback
+    /// @notice Acquisition `count` times in one call: fires `count` independent Entropy requests (one callback
     ///         each), every one priced, escrowed, settled and slippage-checked exactly like a single
-    ///         `acquire`. You pay `count * (acquisitionFee + vrfFee)`; overpayment is refunded. The pool
+    ///         `acquire`. You pay `count * (acquisitionFee + entropyFee)`; overpayment is refunded. The pool
     ///         is static during this request, so the slippage guards are checked once for all `count`;
     ///         each acquisition re-checks drift at its own callback. Note: only the first acquisition of a batch
     ///         earns the cold-gap FWAToken surcharge slice — the rest are "hot" (gap 0), so batching can't farm
@@ -1449,23 +1406,19 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
 
         uint256 fee = _validateAcquisition(maxAcquisitionFee, minWeightedValue);
 
-        uint256 vrf = vrfServiceFee();
-        uint256 cost = count * (fee + vrf);
+        uint256 entropyFeeWei = entropyFee();
+        uint256 cost = count * (fee + entropyFeeWei);
         if (msg.value < cost) revert InsufficientPayment();
 
         lastSelectionBlock = block.number;
         pendingAcquisitionCount += count;
 
-        uint256 vrfTotal = count * vrf;
-        vrfReserve += vrfTotal;
-        emit VrfServiceFeePaid(msg.sender, vrfTotal);
+        emit EntropyFeePaid(msg.sender, count * entropyFeeWei);
 
         requestIds = new uint256[](count);
         for (uint256 i = 0; i < count; i++) {
-            requestIds[i] = _openAcquisition(fee);
+            requestIds[i] = _openAcquisition(fee, entropyFeeWei);
         }
-
-        _maybeAutoTopUp();
 
         _refund(msg.value - cost);
     }
@@ -1486,9 +1439,10 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         if (maxAcquisitionFee != 0 && fee > maxAcquisitionFee) revert AcquisitionFeeTooHigh();
     }
 
-    /// @dev Open one VRF-backed acquisition escrowing `fee`: carve the cold-gap FWAToken surcharge slice, request
-    ///      randomness, and record the pending acquisition. Used by both the single and batch entrypoints.
-    function _openAcquisition(uint256 fee) internal returns (uint256 requestId) {
+    /// @dev Open one Entropy-backed acquisition escrowing `fee`: carve the cold-gap FWAToken surcharge
+    ///      slice, request randomness (forwarding `entropyFeeWei` to Pyth), and record the pending
+    ///      acquisition. Used by both the single and batch entrypoints.
+    function _openAcquisition(uint256 fee, uint256 entropyFeeWei) internal returns (uint256 requestId) {
         // Dynamic surcharge split: carve the cold-gap-weighted slice of the EDGE (fee − EV) that, on a
         // successful acquisition, will buy FWAToken for this purchaser instead of going to depositors. Locked in
         // now from the gap since the previous acquisition, so the purchaser knows what they're getting; the
@@ -1510,19 +1464,16 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
 
         // Escrow the acquisition fee (do NOT distribute yet): it is distributed to depositors only
         // when the acquisition settles, or refunded to the purchaser if the acquisition is cancelled.
-        // Request randomness against the subscription; the coordinator bills the subscription (not this
-        // call) for the eventual fulfillment gas. Native payment is selected via extraArgs. Reverts here
-        // if the subscription can't cover the request (fail-closed) — see `topUpSubscription`.
-        requestId = s_vrfCoordinator.requestRandomWords(
-            VRFV2PlusClient.RandomWordsRequest({
-                keyHash: vrfKeyHash,
-                subId: vrfSubId,
-                requestConfirmations: requestConfirmations,
-                callbackGasLimit: callbackGasLimit,
-                numWords: NUM_WORDS,
-                extraArgs: VRFV2PlusClient._argsToBytes(VRFV2PlusClient.ExtraArgsV1({nativePayment: true}))
-            })
-        );
+        // Request randomness from the pinned provider, forwarding exactly the live fee (Entropy does
+        // not refund excess). Reverts here if the forwarded fee no longer covers the provider's quote
+        // (fail-closed). The returned sequence number is only unique per provider, so the provider is
+        // recorded per request and re-checked in the callback; the collision guard below makes a
+        // cross-provider sequence reuse after an `ENTROPY_PROVIDER` migration unexploitable.
+        address provider = s_entropyProvider;
+        requestId = uint256(s_entropy.requestV2{value: entropyFeeWei}(provider, callbackGasLimit));
+
+        if (acquisitions[requestId].status != AcquisitionStatus.None) revert RequestCollision();
+        acquisitionProvider[requestId] = provider;
 
         acquisitions[requestId] = Acquisition({
             purchaser: msg.sender,
@@ -1542,51 +1493,23 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
     }
 
     /*//////////////////////////////////////////////////////////////
-                        VRF SUBSCRIPTION FUNDING
+                            ENTROPY CALLBACK
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Push the accumulated VRF service-fee reserve into the subscription's native balance.
-    ///         Permissionless — the funds only ever go to the configured subscription, so anyone may
-    ///         trigger the top-up (a keeper, the owner, or a purchaser). This is the self-funding loop:
-    ///         purchasers pay `vrfServiceFee` → `vrfReserve` → here → the sub that pays fulfillment gas.
-    /// @return amount The wei forwarded to the subscription.
-    function topUpSubscription() external nonReentrant returns (uint256 amount) {
-        amount = vrfReserve;
-        if (amount == 0) revert NoVrfReserve();
-        _fundSubscription(amount);
+    /// @dev `IEntropyConsumer` glue: the inherited external `_entropyCallback` authenticates
+    ///      `msg.sender` against this address before dispatching to `entropyCallback` below.
+    function getEntropy() internal view override returns (address) {
+        return address(s_entropy);
     }
 
-    /// @dev Auto-forward the reserve into the sub once it crosses the owner-set threshold, so the sub
-    ///      self-funds inside `acquire`/`acquireBatch` without a separate keeper call. Disabled when
-    ///      `vrfAutoTopUpThreshold == 0`.
-    function _maybeAutoTopUp() internal {
-        uint256 threshold = vrfAutoTopUpThreshold;
-        if (threshold != 0 && vrfReserve >= threshold) _fundSubscription(vrfReserve);
-    }
-
-    /// @dev Move `amount` wei of reserve into the subscription. Effects before interaction; the
-    ///      coordinator's `fundSubscriptionWithNative` just credits the sub balance (no callback here).
-    function _fundSubscription(uint256 amount) internal {
-        vrfReserve -= amount;
-        s_vrfCoordinator.fundSubscriptionWithNative{value: amount}(vrfSubId);
-        emit SubscriptionFunded(vrfSubId, amount);
-    }
-
-    /// @notice The subscription's current native balance, for off-chain monitoring / low-balance alerts.
-    function subscriptionNativeBalance() external view returns (uint96 nativeBalance) {
-        (, nativeBalance,,,) = s_vrfCoordinator.getSubscription(vrfSubId);
-    }
-
-    /*//////////////////////////////////////////////////////////////
-                           CHAINLINK CALLBACK
-    //////////////////////////////////////////////////////////////*/
-
-    /// @notice VRF v2.5 fulfillment entrypoint. The coordinator is the ONLY authorized caller — this is
-    ///         the hand-rolled equivalent of the Chainlink base's `rawFulfillRandomWords` (we don't
-    ///         inherit the base; see the contract header). Dispatches to the internal selection logic.
-    function rawFulfillRandomWords(uint256 requestId, uint256[] calldata randomWords) external {
-        if (msg.sender != address(s_vrfCoordinator)) revert OnlyCoordinator();
-        fulfillRandomWords(requestId, randomWords);
+    /// @dev Entropy fulfillment entrypoint (reached only via the authenticated `_entropyCallback`).
+    ///      Re-checks that the delivering provider is the one recorded for this sequence at request
+    ///      time — sequence numbers are only unique per provider — then dispatches to the internal
+    ///      selection logic.
+    function entropyCallback(uint64 sequence, address provider, bytes32 randomNumber) internal override {
+        uint256 requestId = uint256(sequence);
+        if (acquisitionProvider[requestId] != provider) revert UnknownRequest();
+        _fulfill(requestId, uint256(randomNumber));
     }
 
     /// @dev Selects a listing by weight, settles its accrued fees, removes it from the active pool, and
@@ -1600,7 +1523,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         if (refund != 0) SafeTransferLib.forceSafeTransferETH(acquisition.purchaser, refund);
     }
 
-    function fulfillRandomWords(uint256 requestId, uint256[] calldata randomWords) internal {
+    function _fulfill(uint256 requestId, uint256 randomWord) internal {
         Acquisition storage acquisition = acquisitions[requestId];
 
         if (acquisition.status != AcquisitionStatus.Pending) revert UnknownRequest();
@@ -1610,12 +1533,14 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         if (pendingAcquisitionCount != 0) pendingAcquisitionCount -= 1;
 
         /*
-            Late-callback refund. A word for request `r` cannot exist before `r + requestConfirmations`,
-            so any word-informed deposit matures strictly after `r + maxCallbackDelayBlocks`. Refunding
-            every callback that lands past that horizon guarantees no honored callback can observe a
-            word-informed pool change — and a lingering (reorg-delayed or mempool-stuck) callback simply
-            refunds instead of steering. Cheapest path, run BEFORE any drain so a late callback can never
-            run out of gas. Non-reverting send so a hostile purchaser contract can't brick the callback.
+            Late-callback refund. Under Entropy a reveal for request `r` can exist as early as block `r`
+            itself (C = 0), so a word-informed deposit staged at earliest in the reveal block matures at
+            `>= r + activationDelayBlocks`, strictly after `r + maxCallbackDelayBlocks` (the setters keep
+            R < D). Refunding every callback that lands past that horizon guarantees no honored callback
+            can observe a word-informed pool change — and a lingering (reorg-delayed or mempool-stuck)
+            callback simply refunds instead of steering. Cheapest path, run BEFORE any drain so a late
+            callback can never run out of gas. Non-reverting send so a hostile purchaser contract can't
+            brick the callback.
         */
         if (block.number > acquisition.requestBlock + maxCallbackDelayBlocks) {
             uint256 refundLate = _refundAcquisition(acquisition);
@@ -1676,7 +1601,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
             active listing regardless of concurrent acquisitions, deposits, or post-window withdrawals.
             Finds the slot whose cumulative weight range contains target in TREE_DEPTH descents.
         */
-        uint256 target = randomWords[0] % totalWeight;
+        uint256 target = randomWord % totalWeight;
 
         uint256 slot = _selectSlot(target);
         uint256 listingId = slotToListing[slot];
@@ -1703,7 +1628,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         // Refunded/cancelled acquisitions never reach here, so they never earn. Acquisitions past the emission
         // window still tally so they can claim buyback-funded pots (`purchaserEpochPot`).
         // Tally to the FULFILLMENT epoch (always the current, still-open day) — never the request
-        // epoch — so an async VRF callback that lands after the request-day closed cannot grow a
+        // epoch — so an async Entropy callback that lands after the request-day closed cannot grow a
         // settled epoch's divisor (over-distributing) or revive a swept zero-acquisition epoch.
         uint64 e = _currentEpoch();
         acquisitionsInEpoch[e] += 1;
@@ -1750,17 +1675,17 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         acquisition.listingId = listingId;
         acquisition.status = AcquisitionStatus.Fulfilled;
 
-        emit NFTAllocated(requestId, listingId, acquisition.purchaser, listing.depositor, listing.value, randomWords[0]);
+        emit NFTAllocated(requestId, listingId, acquisition.purchaser, listing.depositor, listing.value, randomWord);
     }
 
     /*//////////////////////////////////////////////////////////////
                              CANCEL A ACQUISITION
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Cancel a pending acquisition whose VRF callback has not landed within `selectionTimeoutBlocks`
+    /// @notice Cancel a pending acquisition whose Entropy callback has not landed within `selectionTimeoutBlocks`
     ///         of the request, refunding the purchaser's escrowed acquisition fee. Permissionless — the
-    ///         refund always goes to the purchaser, so anyone may clear a stuck acquisition. The VRF fee
-    ///         is not refundable (it was paid through to Chainlink).
+    ///         refund always goes to the purchaser, so anyone may clear a stuck acquisition. The Entropy
+    ///         fee is not refundable (it was paid through to Pyth).
     /// @dev Mutually exclusive with fulfillment via the `Pending` status check: whichever of
     ///      cancel/fulfill is mined first wins; a late callback after a cancel simply reverts,
     ///      so the escrowed fee is never both refunded and distributed. A cancellable request is
@@ -2146,7 +2071,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
 
     /// @notice Spend your own accrued surcharge ETH (Mechanism 1) buying FWAToken off the pool and receive it.
     ///         Caller claims for themselves only — so a third party can never force a bad-price
-    ///         (`minOut`-griefed) swap of your allowance. The swap lives here, OUTSIDE the VRF
+    ///         (`minOut`-griefed) swap of your allowance. The swap lives here, OUTSIDE the Entropy
     ///         callback, so the callback stays gas-bounded and revert-free.
     /// @param minOut Slippage guard on the FWAToken received; `0` accepts any.
     function claimAccruedTokens(uint256 minOut) external nonReentrant returns (uint256 tokenOut) {
@@ -2313,7 +2238,7 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
     ///         a later resume of operations stays solvent: post-rescue joiners accrue no unbacked
     ///         emission, while buyback-routed rewards keep working. ETH is deliberately NOT rescuable:
     ///         listing backing, fee credits, and token-buy allowances are user-owned pull paths, and
-    ///         `vrfReserve` exits via `topUpSubscription`.
+    ///         there is no protocol-held Entropy fee reserve (fees pass straight through to Pyth).
     function rescueTokens(address to) external onlyOwner returns (uint256 amount) {
         if (token == address(0)) revert TokenNotConfigured();
         if (to == address(0) || !withdrawOnly) revert InvalidConfig();
@@ -2556,38 +2481,22 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
     /// @notice Set a uint-valued config knob, keyed by a `FWAConfigKeys` constant. Consolidates the
     ///         former per-knob setters into one dispatcher to keep the runtime bytecode under the
     ///         EIP-170 limit; each branch preserves its old setter's validation exactly (bounds,
-    ///         window cross-invariants, narrow-type ranges). The VRF key hash is passed as
-    ///         `uint256(keyHash)`. Unknown keys revert `InvalidConfig`.
+    ///         window cross-invariants, narrow-type ranges). Unknown keys revert `InvalidConfig`.
     function setUint(uint256 key, uint256 value) external onlyOwner {
         if (key == FWAConfigKeys.CALLBACK_GAS_LIMIT) {
             if (value > type(uint32).max) revert InvalidConfig();
             callbackGasLimit = uint32(value);
-        } else if (key == FWAConfigKeys.VRF_SUB_ID) {
-            vrfSubId = value;
-        } else if (key == FWAConfigKeys.VRF_SERVICE_GAS_ESTIMATE) {
-            if (value == 0) revert InvalidConfig();
-            vrfServiceGasEstimate = value;
-        } else if (key == FWAConfigKeys.VRF_SERVICE_MARGIN_BPS) {
-            vrfServiceMarginBps = value; // deliberately uncapped: owner may run a larger buffer
-        } else if (key == FWAConfigKeys.VRF_SERVICE_FLAT_WEI) {
-            vrfServiceFlatWei = value;
-        } else if (key == FWAConfigKeys.VRF_AUTO_TOPUP_THRESHOLD) {
-            vrfAutoTopUpThreshold = value;
-        } else if (key == FWAConfigKeys.REQUEST_CONFIRMATIONS) {
-            if (value > type(uint16).max) revert InvalidConfig();
-            _checkWindowInvariants(value, activationDelayBlocks, maxCallbackDelayBlocks, selectionTimeoutBlocks);
-            requestConfirmations = uint16(value);
         } else if (key == FWAConfigKeys.ACTIVATION_DELAY_BLOCKS) {
-            _checkWindowInvariants(requestConfirmations, value, maxCallbackDelayBlocks, selectionTimeoutBlocks);
+            _checkWindowInvariants(value, maxCallbackDelayBlocks, selectionTimeoutBlocks);
             activationDelayBlocks = value;
         } else if (key == FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS) {
-            _checkWindowInvariants(requestConfirmations, activationDelayBlocks, value, selectionTimeoutBlocks);
+            _checkWindowInvariants(activationDelayBlocks, value, selectionTimeoutBlocks);
             maxCallbackDelayBlocks = value;
         } else if (key == FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK) {
             if (value == 0) revert InvalidConfig();
             maxActivationsPerCallback = value;
         } else if (key == FWAConfigKeys.SELECTION_TIMEOUT_BLOCKS) {
-            _checkWindowInvariants(requestConfirmations, activationDelayBlocks, maxCallbackDelayBlocks, value);
+            _checkWindowInvariants(activationDelayBlocks, maxCallbackDelayBlocks, value);
             selectionTimeoutBlocks = value;
         } else if (key == FWAConfigKeys.MAX_ACQUISITIONS_PER_TX) {
             if (value == 0) revert InvalidConfig();
@@ -2620,8 +2529,6 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
             minBacking = value;
         } else if (key == FWAConfigKeys.PROTOCOL_FEE_TO_TOKEN_BPS) {
             protocolFeeToTokenBps = _bpsCapped(value);
-        } else if (key == FWAConfigKeys.VRF_KEY_HASH) {
-            vrfKeyHash = bytes32(value);
         } else if (key == FWAConfigKeys.MAX_STAGED_LISTINGS) {
             maxStagedListings = value; // 0 = unlimited
         } else {
@@ -2657,16 +2564,19 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
     }
 
     /// @notice Set an address-valued config knob, keyed by a `FWAConfigKeys` constant. Zero address
-    ///         rejected for every key except `WHITELIST_MANAGER` (zero revokes the manager). A new
-    ///         VRF coordinator's subscription must already list this contract as a consumer. Unknown
-    ///         keys revert `InvalidConfig`.
+    ///         rejected for every key except `WHITELIST_MANAGER` (zero revokes the manager). Swapping
+    ///         `ENTROPY` strands in-flight requests (their callbacks fail the new-address auth) until
+    ///         they clear through `cancelAcquisition`; swapping `ENTROPY_PROVIDER` is safe mid-flight —
+    ///         pending requests keep their recorded provider. Unknown keys revert `InvalidConfig`.
     function setAddr(uint256 key, address value) external onlyOwner {
         if (key == FWAConfigKeys.WHITELIST_MANAGER) {
             whitelistManager = value; // zero allowed: revokes the manager (msg.sender is never zero)
         } else if (value == address(0)) {
             revert InvalidConfig();
-        } else if (key == FWAConfigKeys.VRF_COORDINATOR) {
-            s_vrfCoordinator = IVRFCoordinatorV2Plus(value);
+        } else if (key == FWAConfigKeys.ENTROPY) {
+            s_entropy = IEntropyV2(value);
+        } else if (key == FWAConfigKeys.ENTROPY_PROVIDER) {
+            s_entropyProvider = value;
         } else if (key == FWAConfigKeys.PAYOUT_ADDRESS) {
             payoutAddress = value;
         } else {
@@ -2675,20 +2585,21 @@ contract FWA is Ownable, ReentrancyGuard, IUnlockCallback {
         emit ConfigSet(key, uint256(uint160(value)));
     }
 
-    /// @dev Cross-validate the four interacting block windows as a single tuple, so no setter can leave
-    ///      the anti-steering invariant broken by only checking its own bound. Enforces, with C =
-    ///      requestConfirmations, D = activationDelayBlocks, R = maxCallbackDelayBlocks, T =
+    /// @dev Cross-validate the three interacting block windows as a single tuple, so no setter can leave
+    ///      the anti-steering invariant broken by only checking its own bound. Pyth Entropy has no
+    ///      minimum-confirmations floor — a provider reveal can land in the request block itself — so
+    ///      the Chainlink-era "no word before C blocks" constant is pinned at C = 0 and drops out.
+    ///      Enforces, with D = activationDelayBlocks, R = maxCallbackDelayBlocks, T =
     ///      selectionTimeoutBlocks:
-    ///        - C >= MIN_REQUEST_CONFIRMATIONS  (the "no word before C blocks" security axiom)
     ///        - D >= 1                          (staging must actually delay)
-    ///        - C <= R < C + D                  (R tolerates honest callbacks near C, yet is strictly
-    ///                                           below the earliest word-informed maturity C + D)
+    ///        - 1 <= R < D                      (R tolerates honest next-block callbacks, yet is
+    ///                                           strictly below the earliest word-informed maturity D,
+    ///                                           i.e. C + D with C = 0)
     ///        - T > R                           (a cancellable request is always already refund-only)
     ///        - D, R, T <= MAX_WINDOW_BLOCKS    (no unreasonable spans)
-    function _checkWindowInvariants(uint256 c, uint256 d, uint256 r, uint256 t) internal pure {
-        if (c < MIN_REQUEST_CONFIRMATIONS) revert InvalidConfig();
+    function _checkWindowInvariants(uint256 d, uint256 r, uint256 t) internal pure {
         if (d == 0) revert InvalidConfig();
-        if (r < c || r >= c + d) revert InvalidConfig();
+        if (r == 0 || r >= d) revert InvalidConfig();
         if (t <= r) revert InvalidConfig();
         if (d > MAX_WINDOW_BLOCKS || r > MAX_WINDOW_BLOCKS || t > MAX_WINDOW_BLOCKS) revert InvalidConfig();
     }

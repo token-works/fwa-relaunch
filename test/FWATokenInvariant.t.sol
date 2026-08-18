@@ -6,7 +6,7 @@ import {FWA} from "../src/FWA.sol";
 import {FWAConfigKeys} from "../src/FWAConfigKeys.sol";
 import {FWAToken} from "../src/FWAToken.sol";
 import {MockERC721} from "../lib/solady/test/utils/mocks/MockERC721.sol";
-import {MockVRFCoordinator} from "./FWA.t.sol";
+import {MockEntropy} from "./FWA.t.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {IPositionManager} from "@uniswap/v4-periphery/src/interfaces/IPositionManager.sol";
 import {IAllowanceTransfer} from "@uniswap/v4-periphery/lib/permit2/src/interfaces/IAllowanceTransfer.sol";
@@ -19,7 +19,7 @@ import {IAllowanceTransfer} from "@uniswap/v4-periphery/lib/permit2/src/interfac
 contract TokenHandler is Test {
     FWA internal pool;
     FWAToken internal token;
-    MockVRFCoordinator internal wrapper;
+    MockEntropy internal wrapper;
     MockERC721 internal nft;
 
     address[] public actors;
@@ -27,7 +27,7 @@ contract TokenHandler is Test {
     uint256 internal nextTokenId = 1;
     uint256 internal constant MAX_LISTINGS = 32;
 
-    constructor(FWA _fwa, FWAToken _token, MockVRFCoordinator _wrapper, MockERC721 _nft) {
+    constructor(FWA _fwa, FWAToken _token, MockEntropy _wrapper, MockERC721 _nft) {
         pool = _fwa;
         token = _token;
         wrapper = _wrapper;
@@ -146,7 +146,7 @@ contract TokenHandler is Test {
 contract FWATokenInvariantTest is Test {
     FWA internal pool;
     FWAToken internal token;
-    MockVRFCoordinator internal wrapper;
+    MockEntropy internal wrapper;
     MockERC721 internal nft;
     TokenHandler internal handler;
 
@@ -156,9 +156,9 @@ contract FWATokenInvariantTest is Test {
     uint256 constant EMISSION_DAYS = 15;
 
     function setUp() public {
-        wrapper = new MockVRFCoordinator();
+        wrapper = new MockEntropy();
         nft = new MockERC721();
-        pool = new FWA(address(wrapper), 1, bytes32(0));
+        pool = new FWA(address(wrapper), wrapper.provider());
 
         // FWAToken as a plain emission token; pool addresses are dummies (swap paths are out of scope).
         address dummyPM = makeAddr("dummyPoolManager");

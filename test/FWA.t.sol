@@ -5,64 +5,56 @@ import {Test} from "forge-std/Test.sol";
 import {FWA} from "../src/FWA.sol";
 import {FWAConfigKeys} from "../src/FWAConfigKeys.sol";
 import {MockERC721} from "../lib/solady/test/utils/mocks/MockERC721.sol";
-import {VRFV2PlusClient} from "@chainlink/contracts/src/v0.8/vrf/dev/libraries/VRFV2PlusClient.sol";
+import {IEntropyConsumer} from "../src/vendor/pyth-entropy/IEntropyConsumer.sol";
 
-/// @dev Minimal stand-in for the VRF v2.5 SUBSCRIPTION coordinator. Records requests, models a native
-///      subscription balance so under-funding (fail-closed) can be exercised, and lets tests deliver
-///      randomness back through the consumer's callback (authorized as the coordinator). It does NOT
-///      deduct the real fulfillment cost from the balance — tests that need that assert around
-///      `fundSubscriptionWithNative` / `getSubscription` directly.
-contract MockVRFCoordinator {
+/// @dev Minimal stand-in for the Pyth Entropy V2 contract. Mirrors the two entry points FWA uses —
+///      `getFeeV2(provider, gasLimit)` and the payable `requestV2(provider, gasLimit)` (fail-closed on
+///      an insufficient fee, exactly like the real contract) — and lets tests deliver randomness back
+///      through the consumer's authenticated `_entropyCallback` (authorized as this contract).
+contract MockEntropy {
+    /// @dev The provider the pool pins; requests and deliveries both carry it.
+    address public provider = address(0xFEEDFACE);
+
     uint256 public nextRequestId = 1;
     uint256 public lastRequestId;
-    uint256 public nextSubId = 1;
+    address public lastRequestProvider;
+    uint32 public lastGasLimit;
 
-    mapping(uint256 => uint96) public subNative; // subId => native balance
-    mapping(uint256 => mapping(address => bool)) public consumers;
+    /// @notice The live per-request fee `getFeeV2` quotes and `requestV2` enforces (fail-closed,
+    ///         mirroring the real Entropy contract; excess is kept, not refunded). 0 = free requests.
+    uint128 public fee;
 
-    /// @notice When >0, `requestRandomWords` reverts unless the sub's native balance is at least this
-    ///         (simulates the coordinator's fail-closed "insufficient balance" check). 0 disables.
-    uint96 public minBalanceForRequest;
+    /// @notice ETH collected from forwarded request fees, so tests can assert pass-through.
+    uint256 public collectedFees;
 
-    function setMinBalanceForRequest(uint96 v) external {
-        minBalanceForRequest = v;
+    function setFee(uint128 v) external {
+        fee = v;
     }
 
-    function createSubscription() external returns (uint256 subId) {
-        subId = nextSubId++;
+    function setProvider(address p) external {
+        provider = p;
     }
 
-    function addConsumer(uint256 subId, address consumer) external {
-        consumers[subId][consumer] = true;
+    function getFeeV2(address, uint32) external view returns (uint128) {
+        return fee;
     }
 
-    function fundSubscriptionWithNative(uint256 subId) external payable {
-        subNative[subId] += uint96(msg.value);
-    }
-
-    function getSubscription(uint256 subId)
-        external
-        view
-        returns (uint96 balance, uint96 nativeBalance, uint64 reqCount, address owner, address[] memory consumerList)
-    {
-        return (0, subNative[subId], 0, address(this), new address[](0));
-    }
-
-    function requestRandomWords(VRFV2PlusClient.RandomWordsRequest calldata req)
-        external
-        returns (uint256 requestId)
-    {
-        if (minBalanceForRequest != 0 && subNative[req.subId] < minBalanceForRequest) {
-            revert("VRF: insufficient balance");
-        }
-        requestId = nextRequestId++;
-        lastRequestId = requestId;
+    function requestV2(address provider_, uint32 gasLimit) external payable returns (uint64 sequence) {
+        if (msg.value < fee) revert("Entropy: insufficient fee");
+        collectedFees += msg.value;
+        sequence = uint64(nextRequestId++);
+        lastRequestId = uint256(sequence);
+        lastRequestProvider = provider_;
+        lastGasLimit = gasLimit;
     }
 
     function fulfill(address consumer, uint256 requestId, uint256 randomWord) external {
-        uint256[] memory words = new uint256[](1);
-        words[0] = randomWord;
-        FWA(consumer).rawFulfillRandomWords(requestId, words);
+        IEntropyConsumer(consumer)._entropyCallback(uint64(requestId), provider, bytes32(randomWord));
+    }
+
+    /// @dev Deliver with an arbitrary provider, for provider-mismatch tests.
+    function fulfillAs(address consumer, uint256 requestId, address provider_, uint256 randomWord) external {
+        IEntropyConsumer(consumer)._entropyCallback(uint64(requestId), provider_, bytes32(randomWord));
     }
 }
 
@@ -89,12 +81,10 @@ contract FWATest is Test {
     uint256 internal constant MIN_SETTLEMENT_DISCOUNT_BPS = 5_000;
     uint256 internal constant MAX_WINDOW_BLOCKS = 7_200;
     uint256 internal constant SURCHARGE_BPS = 1_000;
-    uint256 internal constant REQUEST_CONFIRMATIONS = 3;
     uint256 internal constant MAX_ACQUISITIONS_PER_TX = 5;
-    uint256 internal constant SUB_ID = 1; // the subId setUp constructs the pool with
 
     FWA internal pool;
-    MockVRFCoordinator internal wrapper;
+    MockEntropy internal wrapper;
     MockERC721 internal nft;
 
     address internal owner = address(this);
@@ -106,15 +96,15 @@ contract FWATest is Test {
     uint256 internal nextTokenId = 1;
 
     /// @dev Mirrors the removed FWA.quoteAcquisitionPriceBatch (dropped for bytecode size):
-    /// count * (acquisitionFee + vrfServiceFee).
+    /// count * (acquisitionFee + entropyFee).
     function _quoteBatch(uint256 count) internal view returns (uint256) {
         (,, uint256 total) = pool.quoteAcquisitionPrice();
         return count * total;
     }
 
     function setUp() public {
-        wrapper = new MockVRFCoordinator();
-        pool = new FWA(address(wrapper), 1, bytes32(0));
+        wrapper = new MockEntropy();
+        pool = new FWA(address(wrapper), wrapper.provider());
         pool.setBool(FWAConfigKeys.ACQUISITIONS_ENABLED, true); // open the game (deploy starts in the loading phase)
         pool.setBool(FWAConfigKeys.WHITELIST_ENABLED, false); // allow any collection; whitelist behaviour has dedicated tests
         pool.setUint(FWAConfigKeys.TOP_LISTING_SHARE_BPS, 0); // isolate the equal fee-split here; grand-listing tests re-enable it
@@ -248,7 +238,7 @@ contract FWATest is Test {
     function test_MinBacking_DefaultIsNonZeroFloor() public {
         // Fresh pool (this suite's setUp zeroes the floor): the contract ships with a non-zero default
         // floor, which raises the capital cost of sybil dust fee-farming.
-        FWA fresh = new FWA(address(wrapper), 1, bytes32(0));
+        FWA fresh = new FWA(address(wrapper), wrapper.provider());
         fresh.setBool(FWAConfigKeys.WHITELIST_ENABLED, false);
         // (No direct getter — the floor's presence is proven by the BelowMinBacking revert below.)
 
@@ -293,7 +283,7 @@ contract FWATest is Test {
 
     function test_Whitelist_DefaultEnabledOnDeploy() public {
         // A fresh deploy (independent of this suite's setUp, which disables the list) gates deposits.
-        FWA fresh = new FWA(address(wrapper), 1, bytes32(0));
+        FWA fresh = new FWA(address(wrapper), wrapper.provider());
         // (No direct getter — the default-on gate is proven by the CollectionNotWhitelisted revert below.)
 
         uint256 tokenId = nextTokenId++;
@@ -457,9 +447,9 @@ contract FWATest is Test {
         uint256 expectedFee = expectedEV * (pool.BPS() + SURCHARGE_BPS) / pool.BPS();
 
         assertEq(pool.acquisitionFee(), expectedFee, "acquisition fee = EV*(1+surcharge)");
-        (uint256 fee, uint256 vrfFee, uint256 total) = pool.quoteAcquisitionPrice();
+        (uint256 fee, uint256 entropyFeeQ, uint256 total) = pool.quoteAcquisitionPrice();
         assertEq(fee, expectedFee);
-        assertEq(vrfFee, 0);
+        assertEq(entropyFeeQ, 0);
         assertEq(total, expectedFee);
     }
 
@@ -478,24 +468,24 @@ contract FWATest is Test {
         uint256 before = purchaser.balance;
         vm.prank(purchaser);
         pool.acquire{value: total + 3 ether}(0, 0);
-        // Only `total` (the acquisition fee, VRF fee is 0 here) should be consumed.
+        // Only `total` (the acquisition fee, entropy fee is 0 here) should be consumed.
         assertEq(purchaser.balance, before - total, "overpayment refunded");
     }
 
-    function test_RequestAcquisition_PaysVRFFeeAndRefundsRest() public {
-        pool.setUint(FWAConfigKeys.VRF_SERVICE_FLAT_WEI, 0.1 ether);
+    function test_RequestAcquisition_PaysEntropyFeeAndRefundsRest() public {
+        wrapper.setFee(0.1 ether);
         _deposit(alice, 5 ether);
 
-        (uint256 fee, uint256 vrfFee, uint256 total) = pool.quoteAcquisitionPrice();
-        assertEq(vrfFee, 0.1 ether);
+        (uint256 fee, uint256 entropyFeeQ, uint256 total) = pool.quoteAcquisitionPrice();
+        assertEq(entropyFeeQ, 0.1 ether);
 
         uint256 before = purchaser.balance;
         vm.prank(purchaser);
         pool.acquire{value: total + 1 ether}(0, 0);
-        // Purchaser pays exactly fee + vrfFee; the rest is refunded.
-        assertEq(purchaser.balance, before - total, "charged fee + vrf only");
-        // The VRF fee left the contract to the wrapper; backing + acquisition fee remain.
-        assertEq(address(pool).balance, 5 ether + fee, "vrf fee forwarded");
+        // Purchaser pays exactly fee + entropyFee; the rest is refunded.
+        assertEq(purchaser.balance, before - total, "charged fee + entropy fee only");
+        // The entropy fee left the contract to the Entropy mock; backing + acquisition fee remain.
+        assertEq(address(pool).balance, 5 ether + fee, "entropy fee forwarded");
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -1486,7 +1476,7 @@ contract FWATest is Test {
     /// @dev After a scripted sequence, the contract balance must cover every liability:
     ///      active backing + allocated-unclaimed backing + outstanding fee credits.
     function test_Solvency_HoldsAcrossSequence() public {
-        pool.setUint(FWAConfigKeys.VRF_SERVICE_FLAT_WEI, 0.05 ether);
+        wrapper.setFee(0.05 ether);
 
         (uint256 pA,) = _deposit(alice, 5 ether);
         (uint256 pB,) = _deposit(bob, 1 ether);
@@ -1855,7 +1845,7 @@ contract FWATest is Test {
     }
 
     function test_CancelAcquisition_RefundsFeeAfterTimeout() public {
-        pool.setUint(FWAConfigKeys.VRF_SERVICE_FLAT_WEI, 0.1 ether); // nonzero VRF fee to separate it from the acquisition fee
+        wrapper.setFee(0.1 ether); // nonzero VRF fee to separate it from the acquisition fee
         (uint256 pA,) = _deposit(alice, 5 ether);
 
         uint256 fee = pool.acquisitionFee();
@@ -1931,16 +1921,16 @@ contract FWATest is Test {
     }
 
     function test_WindowInvariants_CrossValidated() public {
-        uint256 c = REQUEST_CONFIRMATIONS; // 3
         uint256 d = pool.activationDelayBlocks(); // 10
 
-        // R (maxCallbackDelayBlocks) must stay in [C, C+D): below C, or at/above C+D, reverts.
+        // R (maxCallbackDelayBlocks) must stay in [1, D): 0, or at/above D, reverts. (Entropy has no
+        // confirmations floor — a reveal can land in the request block itself, so C = 0 and R < D.)
         vm.expectRevert(FWA.InvalidConfig.selector);
-        pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, c - 1);
+        pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, 0);
         vm.expectRevert(FWA.InvalidConfig.selector);
-        pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, c + d); // == C+D, not strictly below
-        pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, c + d - 1); // just inside -> allowed
-        assertEq(pool.maxCallbackDelayBlocks(), c + d - 1);
+        pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, d); // == D, not strictly below
+        pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, d - 1); // just inside -> allowed
+        assertEq(pool.maxCallbackDelayBlocks(), d - 1);
         pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, 8); // restore
 
         // selectionTimeoutBlocks must stay strictly above R.
@@ -1950,13 +1940,12 @@ contract FWATest is Test {
         pool.setUint(FWAConfigKeys.SELECTION_TIMEOUT_BLOCKS, r + 1); // allowed
         assertEq(pool.selectionTimeoutBlocks(), r + 1);
 
-        // requestConfirmations is floored at the Chainlink minimum of 3.
-        vm.expectRevert(FWA.InvalidConfig.selector);
-        pool.setUint(FWAConfigKeys.REQUEST_CONFIRMATIONS, 2);
-
-        // activationDelayBlocks must actually delay (>= 1).
+        // activationDelayBlocks must actually delay (>= 1) and stay strictly above R.
+        uint256 rNow = pool.maxCallbackDelayBlocks();
         vm.expectRevert(FWA.InvalidConfig.selector);
         pool.setUint(FWAConfigKeys.ACTIVATION_DELAY_BLOCKS, 0);
+        vm.expectRevert(FWA.InvalidConfig.selector);
+        pool.setUint(FWAConfigKeys.ACTIVATION_DELAY_BLOCKS, rNow); // == R, must exceed
 
         // maxActivationsPerCallback must be >= 1.
         vm.expectRevert(FWA.InvalidConfig.selector);
@@ -2200,7 +2189,7 @@ contract FWATest is Test {
     //////////////////////////////////////////////////////////////*/
 
     function test_AcquisitionsDisabled_ByDefaultOnDeploy() public {
-        FWA fresh = new FWA(address(wrapper), 1, bytes32(0));
+        FWA fresh = new FWA(address(wrapper), wrapper.provider());
         // Deploys in the loading phase: acquiring on a fresh pool reverts before any other check.
         vm.expectRevert(FWA.AcquisitionsNotEnabled.selector);
         fresh.acquire(0, 0);
@@ -2285,8 +2274,8 @@ contract FWATest is Test {
         assertEq(pool.topListingId(), top, "below-threshold deposit leaves the top");
     }
 
-    /// @dev Regression: the default `callbackGasLimit` must clear the real cost of the VRF
-    ///      fulfillment callback, or the coordinator runs the callback out of gas and the acquisition is
+    /// @dev Regression: the default `callbackGasLimit` must clear the real cost of the Entropy
+    ///      fulfillment callback, or the provider runs the callback out of gas and the acquisition is
     ///      never recorded on-chain (a silently-lost acquisition). Acquisitioning the top exercises the heaviest
     ///      path (selection walk + fee distribution + grand-listing settle via `_vacateTop`).
     function test_CallbackGasLimit_Default_CoversFulfillCost() public {
@@ -2298,12 +2287,11 @@ contract FWATest is Test {
         vm.prank(purchaser);
         uint256 reqId = pool.acquire{value: total}(0, 0);
 
-        uint256[] memory words = new uint256[](1);
-        words[0] = 0; // acquisition slot 1 (the top) -> hits the _vacateTop settle path
-
+        // random word 0 -> acquisition slot 1 (the top) -> hits the _vacateTop settle path
+        address prov = wrapper.provider();
         vm.prank(address(wrapper));
         uint256 g = gasleft();
-        pool.rawFulfillRandomWords(reqId, words);
+        pool._entropyCallback(uint64(reqId), prov, bytes32(0));
         uint256 used = g - gasleft();
         emit log_named_uint("fulfill callback gas", used);
 
@@ -2657,7 +2645,7 @@ contract FWATest is Test {
         uint256 balBefore = purchaser.balance;
         vm.prank(purchaser);
         pool.acquireBatch{value: cost + 1 ether}(4, 0, 0); // overpay by 1 ETH
-        assertEq(purchaser.balance, balBefore - cost, "charged exactly N*(fee+vrfFee); overpay refunded");
+        assertEq(purchaser.balance, balBefore - cost, "charged exactly N*(fee+entropyFee); overpay refunded");
     }
 
     function test_requestAcquisitions_oneWeiShortReverts() public {
@@ -2759,21 +2747,24 @@ contract FWATest is Test {
         vm.roll(r + pool.maxCallbackDelayBlocks() + 1); // one past the horizon
         wrapper.fulfill(address(pool), req, 0);
         assertEq(uint8(_drawStatus(req)), uint8(FWA.AcquisitionStatus.Refunded), "late callback refunds");
-        // VRF price defaults to 0 in the mock, so the escrowed fee == what the purchaser paid.
+        // The entropy fee defaults to 0 in the mock, so the escrowed fee == what the purchaser paid.
         assertEq(purchaser.balance, balBefore + pool.acquisitionFee(), "escrowed fee refunded on late callback");
     }
 
-    /// @dev The core anti-steering property: a deposit made after the VRF word is public (r+3) is staged,
+    /// @dev The core anti-steering property: a deposit made after the entropy word is public is staged,
     ///      cannot be activated by a front-run `activateListings`, and is never selectable by any honored
-    ///      callback — so selection is exactly the pre-word pool.
+    ///      callback — so selection is exactly the pre-word pool. Under Entropy the reveal can land as
+    ///      early as the REQUEST BLOCK itself (C = 0), so the attack is exercised at its strongest:
+    ///      the word-informed deposit lands in the same block as the request.
     function test_Attack_WordInformedDepositCannotSteer() public {
         (uint256 rich,) = _deposit(alice, 100 ether); // slot 1
         (uint256 cheap,) = _deposit(bob, 1 ether); // slot 2
         (uint256 req, uint256 r) = _openPending();
 
-        // Attacker reads the word at r + requestConfirmations and front-runs the callback with a crafted
-        // large deposit meant to reshape totalWeight. It STAGES instead of joining the pool.
-        vm.roll(r + REQUEST_CONFIRMATIONS);
+        // Attacker sees the provider's reveal in the mempool (possibly in the request block itself)
+        // and front-runs the callback with a crafted large deposit meant to reshape totalWeight.
+        // It STAGES instead of joining the pool.
+        assertEq(block.number, r, "attack mounted in the request block - the earliest a word can exist");
         (uint256 attack,) = _deposit(carol, 50 ether);
         assertEq(uint8(_status(attack)), uint8(FWA.ListingStatus.Staged), "word-informed deposit is staged");
 
@@ -3031,106 +3022,92 @@ contract FWATest is Test {
     }
 
     /*//////////////////////////////////////////////////////////////
-                19. VRF SUBSCRIPTION SERVICE FEE
+                    19. ENTROPY REQUEST FEE
     //////////////////////////////////////////////////////////////*/
 
-    function test_VrfServiceFee_ChargedToReserve_NonRefundable() public {
-        pool.setUint(FWAConfigKeys.VRF_SERVICE_FLAT_WEI, 0.1 ether); // fixed VRF service fee (gas price is 0 in tests)
+    function test_EntropyFee_ForwardedToEntropy_NonRefundable() public {
+        wrapper.setFee(0.1 ether); // fixed provider quote
         _deposit(alice, 5 ether);
 
         uint256 fee = pool.acquisitionFee();
-        uint256 vrf = pool.vrfServiceFee();
-        assertEq(vrf, 0.1 ether, "flat service fee");
+        uint256 entropyFee = pool.entropyFee();
+        assertEq(entropyFee, 0.1 ether, "live provider quote");
 
         (,, uint256 total) = pool.quoteAcquisitionPrice();
-        assertEq(total, fee + vrf, "quote = pool fee + service fee");
-
-        // Auto-top-up is on by default (threshold 0.05e) and 0.1e >= 0.05e, so the reserve forwards to
-        // the sub within acquire. Disable it here to observe the reserve directly.
-        pool.setUint(FWAConfigKeys.VRF_AUTO_TOPUP_THRESHOLD, 0);
+        assertEq(total, fee + entropyFee, "quote = pool fee + entropy fee");
 
         uint256 poolBalBefore = address(pool).balance;
+        uint256 collectedBefore = wrapper.collectedFees();
         vm.prank(purchaser);
         uint256 req = pool.acquire{value: total}(0, 0);
-        assertEq(pool.vrfReserve(), vrf, "service fee escrowed in reserve");
-        assertEq(address(pool).balance, poolBalBefore + total, "pool holds backing-fee + reserve");
+        assertEq(wrapper.collectedFees(), collectedBefore + entropyFee, "fee forwarded to Entropy with the request");
+        assertEq(address(pool).balance, poolBalBefore + fee, "pool holds only backing + escrowed acquisition fee");
 
-        // The service fee is not returned even when the callback refunds (empty pool here: withdraw the
-        // only listing first so selection refunds).
-        // (Reserve is unaffected by callback outcome — it already left the acquisition escrow.)
+        // The entropy fee is sunk with Pyth regardless of the callback outcome; the escrowed
+        // acquisition fee resolves through the normal selection flow.
         wrapper.fulfill(address(pool), req, 0);
-        assertEq(pool.vrfReserve(), vrf, "service fee stays in reserve regardless of callback outcome");
+        assertEq(wrapper.collectedFees(), collectedBefore + entropyFee, "entropy fee never returns");
     }
 
-    function test_TopUpSubscription_ForwardsReserveToSub() public {
-        pool.setUint(FWAConfigKeys.VRF_SERVICE_FLAT_WEI, 0.1 ether);
-        pool.setUint(FWAConfigKeys.VRF_AUTO_TOPUP_THRESHOLD, 0); // manual top-up only
+    function test_EntropyFee_BatchForwardsPerRequest() public {
+        wrapper.setFee(0.02 ether);
         _deposit(alice, 5 ether);
+        _deposit(bob, 5 ether);
+        _deposit(carol, 5 ether);
 
+        uint256 collectedBefore = wrapper.collectedFees();
+        uint256 cost = _quoteBatch(3);
+        vm.prank(purchaser);
+        pool.acquireBatch{value: cost}(3, 0, 0);
+        assertEq(wrapper.collectedFees(), collectedBefore + 3 * 0.02 ether, "one live fee forwarded per request");
+    }
+
+    function test_Acquire_FailsClosedWhenFeeQuoteRises() public {
+        // A purchaser funding against a stale (lower) quote fails the msg.value check — the pool
+        // re-quotes the provider fee live inside `acquire` and requires fee + entropyFee.
+        _deposit(alice, 5 ether);
+        (,, uint256 staleTotal) = pool.quoteAcquisitionPrice();
+
+        wrapper.setFee(0.3 ether); // provider raises the fee after the purchaser quoted
+        vm.prank(purchaser);
+        vm.expectRevert(FWA.InsufficientPayment.selector);
+        pool.acquire{value: staleTotal}(0, 0);
+
+        // Sending the fresh total succeeds.
         (,, uint256 total) = pool.quoteAcquisitionPrice();
         vm.prank(purchaser);
         pool.acquire{value: total}(0, 0);
-        assertEq(pool.vrfReserve(), 0.1 ether, "reserve accrued");
-
-        uint256 subBefore = wrapper.subNative(SUB_ID);
-        uint256 forwarded = pool.topUpSubscription();
-        assertEq(forwarded, 0.1 ether, "reserve forwarded");
-        assertEq(pool.vrfReserve(), 0, "reserve drained");
-        assertEq(wrapper.subNative(SUB_ID), subBefore + 0.1 ether, "sub native funded");
-        assertEq(uint256(pool.subscriptionNativeBalance()), subBefore + 0.1 ether, "balance view matches");
     }
 
-    function test_AutoTopUp_FundsSubInsideAcquire() public {
-        pool.setUint(FWAConfigKeys.VRF_SERVICE_FLAT_WEI, 0.1 ether); // >= default threshold 0.05e -> auto-forwards
-        _deposit(alice, 5 ether);
-
-        (,, uint256 total) = pool.quoteAcquisitionPrice();
-        vm.prank(purchaser);
-        pool.acquire{value: total}(0, 0);
-        assertEq(pool.vrfReserve(), 0, "auto-forwarded, reserve empty");
-        assertEq(wrapper.subNative(SUB_ID), 0.1 ether, "sub auto-funded inside acquire");
-    }
-
-    function test_TopUpSubscription_RevertsWhenEmpty() public {
-        vm.expectRevert(FWA.NoVrfReserve.selector);
-        pool.topUpSubscription();
-    }
-
-    function test_Acquire_FailsClosedWhenSubUnderfunded() public {
-        // Model the coordinator rejecting a request when the sub can't cover it.
-        wrapper.setMinBalanceForRequest(1 ether);
-        _deposit(alice, 5 ether);
-
-        (,, uint256 total) = pool.quoteAcquisitionPrice();
-        vm.deal(purchaser, total);
-        vm.prank(purchaser);
-        vm.expectRevert(); // coordinator: insufficient balance
-        pool.acquire{value: total}(0, 0);
-
-        // Fund the sub past the floor -> requests succeed again.
-        wrapper.fundSubscriptionWithNative{value: 1 ether}(SUB_ID);
-        vm.prank(purchaser);
-        pool.acquire{value: total}(0, 0);
-    }
-
-    function test_RawFulfill_OnlyCoordinator() public {
+    function test_EntropyCallback_OnlyEntropy() public {
         _deposit(alice, 5 ether);
         (uint256 req,) = _openPending();
-        uint256[] memory words = new uint256[](1);
-        words[0] = 0;
-        vm.prank(alice); // not the coordinator
-        vm.expectRevert(FWA.OnlyCoordinator.selector);
-        pool.rawFulfillRandomWords(req, words);
+        address prov = wrapper.provider();
+        vm.prank(alice); // not the Entropy contract
+        vm.expectRevert(bytes("Only Entropy can call this function"));
+        pool._entropyCallback(uint64(req), prov, bytes32(0));
     }
 
-    function test_VrfServiceFee_ScalesWithGasPrice() public {
-        pool.setUint(FWAConfigKeys.VRF_SERVICE_GAS_ESTIMATE, 700_000);
-        pool.setUint(FWAConfigKeys.VRF_SERVICE_MARGIN_BPS, 3_000); // +30%
-        pool.setUint(FWAConfigKeys.VRF_SERVICE_FLAT_WEI, 0);
+    function test_EntropyCallback_ProviderMismatch_Reverts() public {
+        _deposit(alice, 5 ether);
+        (uint256 req,) = _openPending();
 
-        vm.txGasPrice(2 gwei);
-        // 700_000 * 2 gwei * 1.3 = 1_820_000 gwei = 0.00182 ether
-        assertEq(pool.vrfServiceFee(), 700_000 * 2 gwei * 13_000 / 10_000, "gas-scaled service fee");
+        // A delivery attributed to a different provider must not resolve the request (sequence
+        // numbers are only unique per provider).
+        vm.expectRevert(FWA.UnknownRequest.selector);
+        wrapper.fulfillAs(address(pool), req, makeAddr("rogue provider"), 0);
+        assertEq(uint8(_drawStatus(req)), uint8(FWA.AcquisitionStatus.Pending), "still pending");
+
+        // The recorded provider's delivery resolves it.
+        wrapper.fulfill(address(pool), req, 0);
+        assertEq(uint8(_drawStatus(req)), uint8(FWA.AcquisitionStatus.Fulfilled), "fulfilled by pinned provider");
+    }
+
+    function test_EntropyFee_TracksLiveQuote() public {
+        wrapper.setFee(0.005 ether);
+        assertEq(pool.entropyFee(), 0.005 ether, "fee tracks the provider quote");
+        wrapper.setFee(0.5 ether);
+        assertEq(pool.entropyFee(), 0.5 ether, "fee re-quotes live");
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -3149,25 +3126,7 @@ contract FWATest is Test {
         pool.setUint(FWAConfigKeys.CALLBACK_GAS_LIMIT, 900_000);
         assertEq(pool.callbackGasLimit(), 900_000);
 
-        _expectConfigSet(FWAConfigKeys.VRF_SUB_ID, 42);
-        pool.setUint(FWAConfigKeys.VRF_SUB_ID, 42);
-
-        _expectConfigSet(FWAConfigKeys.VRF_SERVICE_GAS_ESTIMATE, 500_000);
-        pool.setUint(FWAConfigKeys.VRF_SERVICE_GAS_ESTIMATE, 500_000);
-
-        _expectConfigSet(FWAConfigKeys.VRF_SERVICE_MARGIN_BPS, 12_000); // deliberately uncapped
-        pool.setUint(FWAConfigKeys.VRF_SERVICE_MARGIN_BPS, 12_000);
-
-        _expectConfigSet(FWAConfigKeys.VRF_SERVICE_FLAT_WEI, 1 gwei);
-        pool.setUint(FWAConfigKeys.VRF_SERVICE_FLAT_WEI, 1 gwei);
-
-        _expectConfigSet(FWAConfigKeys.VRF_AUTO_TOPUP_THRESHOLD, 0);
-        pool.setUint(FWAConfigKeys.VRF_AUTO_TOPUP_THRESHOLD, 0);
-
-        // Window tuple defaults: C=3, D=10, R=8, T=30.
-        _expectConfigSet(FWAConfigKeys.REQUEST_CONFIRMATIONS, 4);
-        pool.setUint(FWAConfigKeys.REQUEST_CONFIRMATIONS, 4);
-
+        // Window tuple defaults: D=10, R=8, T=30 (C = 0 under Entropy — no confirmations knob).
         _expectConfigSet(FWAConfigKeys.ACTIVATION_DELAY_BLOCKS, 12);
         pool.setUint(FWAConfigKeys.ACTIVATION_DELAY_BLOCKS, 12);
         assertEq(pool.activationDelayBlocks(), 12);
@@ -3226,9 +3185,6 @@ contract FWATest is Test {
 
         _expectConfigSet(FWAConfigKeys.PROTOCOL_FEE_TO_TOKEN_BPS, 5_000);
         pool.setUint(FWAConfigKeys.PROTOCOL_FEE_TO_TOKEN_BPS, 5_000);
-
-        _expectConfigSet(FWAConfigKeys.VRF_KEY_HASH, uint256(keccak256("lane")));
-        pool.setUint(FWAConfigKeys.VRF_KEY_HASH, uint256(keccak256("lane")));
     }
 
     /// @dev Every revert condition the pre-consolidation setters enforced still reverts InvalidConfig.
@@ -3236,30 +3192,22 @@ contract FWATest is Test {
         // Narrow-type range checks.
         vm.expectRevert(FWA.InvalidConfig.selector);
         pool.setUint(FWAConfigKeys.CALLBACK_GAS_LIMIT, uint256(type(uint32).max) + 1);
-        vm.expectRevert(FWA.InvalidConfig.selector);
-        pool.setUint(FWAConfigKeys.REQUEST_CONFIRMATIONS, uint256(type(uint16).max) + 1);
 
         // Zero floors.
-        vm.expectRevert(FWA.InvalidConfig.selector);
-        pool.setUint(FWAConfigKeys.VRF_SERVICE_GAS_ESTIMATE, 0);
         vm.expectRevert(FWA.InvalidConfig.selector);
         pool.setUint(FWAConfigKeys.MAX_ACTIVATIONS_PER_CALLBACK, 0);
         vm.expectRevert(FWA.InvalidConfig.selector);
         pool.setUint(FWAConfigKeys.MAX_ACQUISITIONS_PER_TX, 0);
 
-        // Window-tuple cross-invariants (defaults C=3, D=10, R=8, T=30).
-        vm.expectRevert(FWA.InvalidConfig.selector);
-        pool.setUint(FWAConfigKeys.REQUEST_CONFIRMATIONS, 2); // < MIN_REQUEST_CONFIRMATIONS
-        vm.expectRevert(FWA.InvalidConfig.selector);
-        pool.setUint(FWAConfigKeys.REQUEST_CONFIRMATIONS, 9); // C > R
+        // Window-tuple cross-invariants (defaults D=10, R=8, T=30; C = 0 under Entropy).
         vm.expectRevert(FWA.InvalidConfig.selector);
         pool.setUint(FWAConfigKeys.ACTIVATION_DELAY_BLOCKS, 0); // staging must delay
         vm.expectRevert(FWA.InvalidConfig.selector);
-        pool.setUint(FWAConfigKeys.ACTIVATION_DELAY_BLOCKS, 5); // R >= C + D
+        pool.setUint(FWAConfigKeys.ACTIVATION_DELAY_BLOCKS, 5); // R >= D
         vm.expectRevert(FWA.InvalidConfig.selector);
-        pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, 2); // R < C
+        pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, 0); // R must be >= 1
         vm.expectRevert(FWA.InvalidConfig.selector);
-        pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, 13); // R >= C + D
+        pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, 13); // R >= D
         vm.expectRevert(FWA.InvalidConfig.selector);
         pool.setUint(FWAConfigKeys.MAX_CALLBACK_DELAY_BLOCKS, 31); // T <= R
         vm.expectRevert(FWA.InvalidConfig.selector);
@@ -3316,10 +3264,15 @@ contract FWATest is Test {
         _expectConfigSet(FWAConfigKeys.ACQUISITIONS_ENABLED, 0);
         pool.setBool(FWAConfigKeys.ACQUISITIONS_ENABLED, false);
 
-        _expectConfigSet(FWAConfigKeys.VRF_COORDINATOR, uint256(uint160(address(wrapper))));
-        pool.setAddr(FWAConfigKeys.VRF_COORDINATOR, address(wrapper));
+        _expectConfigSet(FWAConfigKeys.ENTROPY, uint256(uint160(address(wrapper))));
+        pool.setAddr(FWAConfigKeys.ENTROPY, address(wrapper));
         vm.expectRevert(FWA.InvalidConfig.selector);
-        pool.setAddr(FWAConfigKeys.VRF_COORDINATOR, address(0));
+        pool.setAddr(FWAConfigKeys.ENTROPY, address(0));
+
+        _expectConfigSet(FWAConfigKeys.ENTROPY_PROVIDER, uint256(uint160(address(wrapper.provider()))));
+        pool.setAddr(FWAConfigKeys.ENTROPY_PROVIDER, wrapper.provider());
+        vm.expectRevert(FWA.InvalidConfig.selector);
+        pool.setAddr(FWAConfigKeys.ENTROPY_PROVIDER, address(0));
 
         _expectConfigSet(FWAConfigKeys.PAYOUT_ADDRESS, uint256(uint160(carol)));
         pool.setAddr(FWAConfigKeys.PAYOUT_ADDRESS, carol);
@@ -3331,7 +3284,7 @@ contract FWATest is Test {
     /// @dev The first ACQUISITIONS_ENABLED=true starts the 15-day emission clock exactly once
     ///      (the side effect the dedicated setter used to carry).
     function test_ConfigDispatcher_AcquisitionsEnabled_StartsEmissionOnce() public {
-        FWA fresh = new FWA(address(wrapper), 1, bytes32(0));
+        FWA fresh = new FWA(address(wrapper), wrapper.provider());
         assertEq(fresh.emissionStart(), 0, "clock unset on deploy");
 
         vm.expectEmit(false, false, false, true, address(fresh));
@@ -3361,7 +3314,7 @@ contract FWATest is Test {
         vm.expectRevert(FWA.InvalidConfig.selector);
         pool.setBool(FWAConfigKeys.SURCHARGE_BPS, true);
         vm.expectRevert(FWA.InvalidConfig.selector);
-        pool.setAddr(FWAConfigKeys.VRF_SUB_ID, carol);
+        pool.setAddr(FWAConfigKeys.SURCHARGE_BPS, carol);
 
         // onlyOwner gates all three.
         vm.startPrank(alice);

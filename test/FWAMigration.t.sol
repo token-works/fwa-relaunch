@@ -17,7 +17,7 @@ import {FWAToken, POOL_TICK_SPACING} from "../src/FWAToken.sol";
 import {FWATokenHook} from "../src/FWATokenHook.sol";
 import {TokenPosmHelper} from "./support/TokenPosmHelper.sol";
 import {MockERC721} from "../lib/solady/test/utils/mocks/MockERC721.sol";
-import {MockVRFCoordinator} from "./FWA.t.sol";
+import {MockEntropy} from "./FWA.t.sol";
 
 /// @dev Proves FWA.sol alone can be redeployed after a bug WITHOUT touching FWAToken, the hook, or
 ///      the v4 pool: the old FWA drains in withdraw-only mode, `rescueTokens` moves the emission
@@ -31,7 +31,7 @@ contract FWAMigrationTest is Deployers, TokenPosmHelper {
     uint256 constant PURCHASER_BUCKET = 150_000_000 ether;
 
     FWA oldFWA;
-    MockVRFCoordinator wrapper;
+    MockEntropy wrapper;
     MockERC721 nft;
     FWAToken token;
     FWATokenHook hook;
@@ -83,8 +83,8 @@ contract FWAMigrationTest is Deployers, TokenPosmHelper {
         token.launch{value: 2}(SQRT_PRICE_1_1, TickMath.minUsableTick(POOL_TICK_SPACING), int24(0));
 
         // --- the ORIGINAL FWA, wired exactly like DeployFWABase ---
-        wrapper = new MockVRFCoordinator();
-        oldFWA = new FWA(address(wrapper), 1, bytes32(0));
+        wrapper = new MockEntropy();
+        oldFWA = new FWA(address(wrapper), wrapper.provider());
         oldFWA.setBool(FWAConfigKeys.WHITELIST_ENABLED, false);
         oldFWA.setUint(FWAConfigKeys.TOP_LISTING_SHARE_BPS, 0);
 
@@ -121,8 +121,8 @@ contract FWAMigrationTest is Deployers, TokenPosmHelper {
 
     /// @dev Deploy a replacement FWA and run the runbook's repoint sequence (docs/MIGRATION.md step 3).
     function _deployAndWireNewFWA() internal returns (FWA newFWA) {
-        newFWA = new FWA(address(wrapper), 1, bytes32(0));
-        wrapper.addConsumer(1, address(newFWA)); // VRF sub is externally owned: just register the new consumer
+        newFWA = new FWA(address(wrapper), wrapper.provider());
+        // Pyth Entropy needs no consumer registration — any contract may request by paying the fee.
         newFWA.setBool(FWAConfigKeys.WHITELIST_ENABLED, false);
         newFWA.setUint(FWAConfigKeys.TOP_LISTING_SHARE_BPS, 0);
         newFWA.setToken(address(token), address(manager), address(hook));
@@ -152,7 +152,7 @@ contract FWAMigrationTest is Deployers, TokenPosmHelper {
     }
 
     function test_RescueTokens_RevertsWhenTokenUnset() public {
-        FWA fresh = new FWA(address(wrapper), 1, bytes32(0));
+        FWA fresh = new FWA(address(wrapper), wrapper.provider());
         fresh.setBool(FWAConfigKeys.WITHDRAW_ONLY, true);
         vm.expectRevert(FWA.TokenNotConfigured.selector);
         fresh.rescueTokens(address(this));

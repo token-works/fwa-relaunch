@@ -1,5 +1,4 @@
 solady/=lib/solady/
 forge-std/=lib/forge-std/src/
-@chainlink/contracts/=lib/chainlink-evm/contracts/
 @uniswap/v4-core/=lib/v4-core/
 @uniswap/v4-periphery/=lib/v4-periphery/

@@ -5,14 +5,14 @@ import {Test, console} from "forge-std/Test.sol";
 import {FWA} from "../src/FWA.sol";
 import {FWAConfigKeys} from "../src/FWAConfigKeys.sol";
 import {MockERC721} from "../lib/solady/test/utils/mocks/MockERC721.sol";
-import {MockVRFCoordinator} from "./FWA.t.sol";
+import {MockEntropy} from "./FWA.t.sol";
 
 /// @dev Gas benchmark. Seeds the listing tree to a given size, then meters each state-changing
 ///      function with `gasleft()` deltas. Run with:
 ///        forge test --match-path test/FWAGas.t.sol -vv
 contract FWAGasTest is Test {
     FWA internal pool;
-    MockVRFCoordinator internal wrapper;
+    MockEntropy internal wrapper;
     MockERC721 internal nft;
 
     address internal whale = makeAddr("whale");
@@ -21,8 +21,8 @@ contract FWAGasTest is Test {
     uint256 internal constant V = 0.001 ether; // per-listing backing (= weight)
 
     function setUp() public {
-        wrapper = new MockVRFCoordinator();
-        pool = new FWA(address(wrapper), 1, bytes32(0));
+        wrapper = new MockEntropy();
+        pool = new FWA(address(wrapper), wrapper.provider());
         pool.setBool(FWAConfigKeys.ACQUISITIONS_ENABLED, true); // open the game (deploy starts in the loading phase)
         pool.setBool(FWAConfigKeys.WHITELIST_ENABLED, false); // gas measurements use a bare mock collection
         pool.setUint(FWAConfigKeys.MIN_BACKING, 0); // gas fixtures use sub-floor backings (V = 0.001 ether)
@@ -51,10 +51,9 @@ contract FWAGasTest is Test {
         (,, uint256 total) = pool.quoteAcquisitionPrice();
         vm.prank(purchaser);
         uint256 reqId = pool.acquire{value: total}(0, 0);
-        uint256[] memory words = new uint256[](1);
-        words[0] = word;
+        address prov = wrapper.provider();
         vm.prank(address(wrapper));
-        pool.rawFulfillRandomWords(reqId, words);
+        pool._entropyCallback(uint64(reqId), prov, bytes32(word));
         (,,, listingId,) = pool.acquisitions(reqId);
     }
 
@@ -98,11 +97,10 @@ contract FWAGasTest is Test {
         uint256 reqId = pool.acquire{value: total}(0, 0);
         _log("acquire      ", n, g - gasleft());
 
-        uint256[] memory words = new uint256[](1);
-        words[0] = 0xABCDEF;
+        address prov2 = wrapper.provider();
         vm.prank(address(wrapper));
         g = gasleft();
-        pool.rawFulfillRandomWords(reqId, words);
+        pool._entropyCallback(uint64(reqId), prov2, bytes32(uint256(0xABCDEF)));
         _log("fulfill(callback)", n, g - gasleft());
         (,,, uint256 drawn1,) = pool.acquisitions(reqId);
 

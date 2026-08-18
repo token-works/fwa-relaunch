@@ -7,7 +7,7 @@ import {FixedPointMathLib} from "solady/src/utils/FixedPointMathLib.sol";
 import {FWA} from "../src/FWA.sol";
 import {FWAConfigKeys} from "../src/FWAConfigKeys.sol";
 import {MockERC721} from "../lib/solady/test/utils/mocks/MockERC721.sol";
-import {MockVRFCoordinator} from "./FWA.t.sol";
+import {MockEntropy} from "./FWA.t.sol";
 
 /// @notice Sweeps the depositor fee-share weighting f(value) ∈ {equal, √value, linear} across two
 ///         regimes and prints/asserts the resulting A-vs-B split. A standalone simulation harness
@@ -450,8 +450,8 @@ contract FeeWeightingSweepTest is Test {
         // The live contract now splits acquisition fees EQUALLY per listing, so cross-check against the
         // harness EQUAL model. The grand-listing topListingShare is disabled here to isolate the fee split
         // (the harness models only the acquisition-fee distribution, not the top pot).
-        MockVRFCoordinator wrapper = new MockVRFCoordinator();
-        FWA pool = new FWA(address(wrapper), 1, bytes32(0));
+        MockEntropy wrapper = new MockEntropy();
+        FWA pool = new FWA(address(wrapper), wrapper.provider());
         pool.setBool(FWAConfigKeys.ACQUISITIONS_ENABLED, true);
         pool.setBool(FWAConfigKeys.WHITELIST_ENABLED, false);
         pool.setUint(FWAConfigKeys.TOP_LISTING_SHARE_BPS, 0); // isolate the equal split
